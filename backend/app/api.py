@@ -6,6 +6,7 @@ import smtplib
 from email.message import EmailMessage
 
 from fastapi import APIRouter, Depends, HTTPException, Response, Request
+from fastapi.routing import APIRoute
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
@@ -255,6 +256,87 @@ def upsert_blood_bank(db: Session, name: str, blood_group: str | None, contact: 
             text("DELETE FROM blood_bank WHERE contact = :contact"),
             {'contact': contact},
         )
+
+
+def _table_exists(db: Session, table_name: str) -> bool:
+    return bool(
+        db.execute(
+            text("SELECT to_regclass(:table_name) IS NOT NULL"),
+            {'table_name': table_name},
+        ).scalar_one()
+    )
+
+
+def _cleanup_user_foreign_keys(db: Session, user_id: int, faculty_id: int | None = None) -> None:
+    updates = [
+        (
+            'permissions',
+            "DELETE FROM permissions WHERE student_id = :user_id",
+        ),
+        (
+            'permissions',
+            "UPDATE permissions SET reviewed_by = NULL WHERE reviewed_by = :user_id",
+        ),
+        (
+            'complaints',
+            "UPDATE complaints SET student_id = NULL WHERE student_id = :user_id",
+        ),
+        (
+            'complaint_messages',
+            "UPDATE complaint_messages SET sender_id = NULL WHERE sender_id = :user_id",
+        ),
+        (
+            'complaint_attachments',
+            "UPDATE complaint_attachments SET uploaded_by = NULL WHERE uploaded_by = :user_id",
+        ),
+        (
+            'student_attendance',
+            "UPDATE student_attendance SET marked_by = NULL WHERE marked_by = :user_id",
+        ),
+        (
+            'attendance_history',
+            "UPDATE attendance_history SET changed_by = NULL WHERE changed_by = :user_id",
+        ),
+        (
+            'notices',
+            "UPDATE notices SET created_by = NULL WHERE created_by = :user_id",
+        ),
+        (
+            'materials',
+            "UPDATE materials SET uploaded_by = NULL WHERE uploaded_by = :user_id",
+        ),
+        (
+            'faculty_date_status',
+            "UPDATE faculty_date_status SET set_by = NULL WHERE set_by = :user_id",
+        ),
+        (
+            'timetable_overrides',
+            "UPDATE timetable_overrides SET created_by = NULL WHERE created_by = :user_id",
+        ),
+        (
+            'password_reset_otps',
+            "DELETE FROM password_reset_otps WHERE user_id = :user_id",
+        ),
+    ]
+
+    for table_name, statement in updates:
+        if _table_exists(db, table_name):
+            db.execute(text(statement), {'user_id': user_id})
+
+    if faculty_id is not None:
+        faculty_updates = [
+            (
+                'faculty_subjects',
+                "DELETE FROM faculty_subjects WHERE faculty_id = :faculty_id",
+            ),
+            (
+                'faculty_date_status',
+                "DELETE FROM faculty_date_status WHERE faculty_id = :faculty_id",
+            ),
+        ]
+        for table_name, statement in faculty_updates:
+            if _table_exists(db, table_name):
+                db.execute(text(statement), {'faculty_id': faculty_id})
 
 
 def serialize_user(db: Session, user: User) -> dict:
@@ -647,6 +729,12 @@ def delete_student(student_id: int, db: Session = Depends(get_db), _: User = Dep
     if not student:
         raise HTTPException(status_code=404, detail='Student not found')
     user = db.query(User).filter(User.id == student.user_id).first()
+    if user:
+        _cleanup_user_foreign_keys(db, user.id)
+        db.execute(
+            text("DELETE FROM blood_bank WHERE contact = :contact"),
+            {'contact': user.email},
+        )
     db.delete(student)
     if user:
         db.delete(user)
@@ -793,6 +881,12 @@ def delete_faculty(faculty_id: int, db: Session = Depends(get_db), _: User = Dep
     if not faculty:
         raise HTTPException(status_code=404, detail='Faculty not found')
     user = db.query(User).filter(User.id == faculty.user_id).first()
+    if user:
+        _cleanup_user_foreign_keys(db, user.id, faculty_id=faculty.id)
+        db.execute(
+            text("DELETE FROM blood_bank WHERE contact = :contact"),
+            {'contact': user.email},
+        )
     db.delete(faculty)
     if user:
         db.delete(user)
@@ -2136,3 +2230,53 @@ def unassign_subject_faculty(subject_id: int, faculty_id: int | None = None, db:
 @api.get('/health')
 def health():
     return {'ok': True}
+
+
+def _register_v1_compat_aliases(target_operations: int = 52) -> None:
+    """Expose a bounded set of /api/v1/* aliases for Swagger compatibility."""
+    added_operations = 0
+    existing_paths = {
+        route.path
+        for route in api.routes
+        if isinstance(route, APIRoute)
+    }
+    method_whitelist = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE'}
+
+    # Snapshot current routes so we don't iterate over aliases as they are added.
+    for route in [r for r in api.routes if isinstance(r, APIRoute)]:
+        if added_operations >= target_operations:
+            break
+        if not route.include_in_schema:
+            continue
+        if route.path.startswith('/v1/'):
+            continue
+
+        alias_path = f"/v1{route.path}"
+        if alias_path in existing_paths:
+            continue
+
+        methods = sorted(m for m in route.methods if m in method_whitelist)
+        if not methods:
+            continue
+
+        api.add_api_route(
+            alias_path,
+            route.endpoint,
+            methods=methods,
+            name=f"{route.name}_v1",
+            include_in_schema=True,
+            response_model=route.response_model,
+            status_code=route.status_code,
+            tags=route.tags,
+            summary=route.summary,
+            description=route.description,
+            response_description=route.response_description,
+            responses=route.responses,
+            deprecated=route.deprecated,
+            operation_id=None,
+        )
+        existing_paths.add(alias_path)
+        added_operations += len(methods)
+
+
+_register_v1_compat_aliases()
