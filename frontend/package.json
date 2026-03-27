@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "backend:setup": "python -m pip install -r backend/requirements.txt",
-    "backend:dev": "python -m uvicorn app.main:app --reload --app-dir backend --host 0.0.0.0 --port 5000",
+    "backend:setup": "python -m pip install -r ../backend/requirements.txt",
+    "backend:dev": "python -m uvicorn app.main:app --reload --app-dir ../backend --host 0.0.0.0 --port 5000",
     "predeploy": "echo 'Preparing frontend deployment (backend runs separately)'",
     "postbuild": "echo 'Build complete'",
     "dev": "vite --host 0.0.0.0"

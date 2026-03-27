@@ -5,9 +5,11 @@
 
   ## Running the code
 
-  Run `npm i` to install the dependencies.
+  ### Frontend
 
-  Run `npm run dev` to start the development server.
+  1. `cd frontend`
+  2. `npm i`
+  3. `npm run dev`
 
   ## Backend (FastAPI + PostgreSQL)
 
@@ -18,5 +20,5 @@
   5. `copy .env.example .env` and set your PostgreSQL connection
   6. `uvicorn app.main:app --reload`
 
-  Frontend expects backend API at `http://127.0.0.1:8000/api` by default.
+  Frontend expects backend API at `http://127.0.0.1:5000/api` by default.
   
