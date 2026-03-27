@@ -10,6 +10,10 @@ class Settings(BaseSettings):
     jwt_algorithm: str = 'HS256'
     access_token_expire_minutes: int = 120
     backend_cors_origins: str = 'http://localhost:5173,http://127.0.0.1:5173'
+    backend_cors_origin_regex: str | None = (
+        r'^https://[a-zA-Z0-9-]+\.(trycloudflare\.com|ngrok-free\.app)$'
+    )
+    frontend_url: str | None = None
     seed_demo_data: bool = False
     blood_bank_sync_on_startup: bool = False
     smtp_host: str | None = None
@@ -51,7 +55,11 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
-        return [origin.strip() for origin in self.backend_cors_origins.split(',') if origin.strip()]
+        origins = [origin.strip() for origin in self.backend_cors_origins.split(',') if origin.strip()]
+        if self.frontend_url and self.frontend_url.strip():
+            origins.append(self.frontend_url.strip())
+        # Preserve order while avoiding duplicates.
+        return list(dict.fromkeys(origins))
 
 
 settings = Settings()

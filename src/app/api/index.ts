@@ -321,14 +321,45 @@ export const quotesAPI = {
   },
 };
 
+export const bloodbankAPI = {
+  async getAll() {
+    return request('/bloodbank', {}, true);
+  },
+
+  async create(data: any) {
+    return request('/bloodbank', { method: 'POST', body: JSON.stringify(data) }, true);
+  },
+
+  async update(entryId: string | number, data: any) {
+    return request(`/bloodbank/${entryId}`, { method: 'PUT', body: JSON.stringify(data) }, true);
+  },
+
+  async delete(entryId: string | number) {
+    return request(`/bloodbank/${entryId}`, { method: 'DELETE' }, true);
+  },
+};
+
+export const adminNotificationsAPI = {
+  async getAll(limit = 30) {
+    return request(`/admin/notifications?limit=${encodeURIComponent(String(limit))}`, {}, true);
+  },
+  async markRead(notificationId: number) {
+    return request(`/admin/notifications/${notificationId}/read`, { method: 'PUT' }, true);
+  },
+  async markAllRead() {
+    return request('/admin/notifications/read-all', { method: 'PUT' }, true);
+  },
+};
+
 
 
 export const studentsAPI = {
-  async getAll(filters?: { course?: string; semester?: string; section?: string }) {
+  async getAll(filters?: { course?: string; semester?: string; section?: string; academicYear?: string }) {
     const params = new URLSearchParams();
     if (filters?.course) params.set('course', filters.course);
     if (filters?.semester) params.set('semester', filters.semester);
     if (filters?.section) params.set('section', filters.section);
+    if (filters?.academicYear) params.set('academic_year', filters.academicYear);
     const query = params.toString();
     return request('/students' + (query ? `?${query}` : ''), {}, true);
   },
@@ -397,6 +428,14 @@ export const studentsAPI = {
 export const attendanceAPI = {
   async getAll() {
     return request('/attendance', {}, true);
+  },
+  async getHistory(filters?: { course?: string; semester?: string; academicYear?: string }) {
+    const params = new URLSearchParams();
+    if (filters?.course) params.set('course', filters.course);
+    if (filters?.semester) params.set('semester', filters.semester);
+    if (filters?.academicYear) params.set('academic_year', filters.academicYear);
+    const query = params.toString();
+    return request('/attendance/history' + (query ? `?${query}` : ''), {}, true);
   },
   async analytics(period: 'week' | 'month' | 'semester', semester: string = 'all') {
     const params = new URLSearchParams();

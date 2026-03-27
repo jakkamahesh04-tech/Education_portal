@@ -1,7 +1,10 @@
 import React from 'react';
-import { ArrowLeft, LogOut, Lock, User, Phone, Mail, Eye, EyeOff, CheckCircle2, Droplet, GraduationCap, Building2, Award, Clock } from 'lucide-react';
+import { ArrowLeft, LogOut, Lock, User, Phone, Mail, Eye, EyeOff, CheckCircle2, Droplet, GraduationCap, Building2, Award, Clock, Pencil } from 'lucide-react';
 import { LogoutConfirmModal } from './LogoutConfirmModal';
 import { authAPI } from '../api';
+import { ProfilePhotoModal } from './ProfilePhotoModal';
+import adminProfilePic from '../../adminprofilepic.jpg';
+import { appStorage } from './';
 
 
 interface AdminProfilePageProps {
@@ -11,6 +14,7 @@ interface AdminProfilePageProps {
 
 export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
   const [showPasswordModal, setShowPasswordModal] = React.useState(false);
+  const [showEditModal, setShowEditModal] = React.useState(false);
   const [showLogoutModal, setShowLogoutModal] = React.useState(false);
   const [showPhotoModal, setShowPhotoModal] = React.useState(false);
   const [oldPassword, setOldPassword] = React.useState('');
@@ -21,6 +25,8 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
   const [showConfirmPassword, setShowConfirmPassword] = React.useState(false);
   const [passwordError, setPasswordError] = React.useState('');
   const [showSuccess, setShowSuccess] = React.useState(false);
+  const [adminPhotoUrl, setAdminPhotoUrl] = React.useState<string>(adminProfilePic);
+  const [isSavingEdit, setIsSavingEdit] = React.useState(false);
   const [profileData, setProfileData] = React.useState({
     name: 'Administrator',
     userId: '',
@@ -33,25 +39,54 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
     experience: '',
     specialization: '',
   });
+  const [editProfileData, setEditProfileData] = React.useState({
+    name: '',
+    email: '',
+    contactNumber: '',
+    department: '',
+    gender: '',
+    bloodGroup: '',
+    qualification: '',
+    experience: '',
+    specialization: '',
+    photoUrl: '',
+  });
 
   React.useEffect(() => {
     const loadProfile = async () => {
       try {
         const me = await authAPI.me();
+        const overridesRaw = appStorage.getItem('admin_profile_overrides');
+        const overrides = overridesRaw ? JSON.parse(overridesRaw) : null;
         setProfileData({
-          name: me.name || 'Administrator',
+          name: overrides?.name || me.name || 'Administrator',
           userId: me.userId || me.username || '',
           email: me.email || '',
-          contactNumber: me.phone || '',
-          department: me.department || 'Administration',
-          gender: me.gender || '',
-          bloodGroup: me.blood_group || '',
-          qualification: '',
-          experience: '',
-          specialization: '',
+          contactNumber: overrides?.contactNumber || me.phone || '',
+          department: overrides?.department || me.department || 'Administration',
+          gender: overrides?.gender || me.gender || '',
+          bloodGroup: overrides?.bloodGroup || me.blood_group || '',
+          qualification: overrides?.qualification || '',
+          experience: overrides?.experience || '',
+          specialization: overrides?.specialization || '',
+        });
+        const nextPhoto = overrides?.photoUrl || me.avatar_url || me.profile_picture || adminProfilePic;
+        setAdminPhotoUrl(nextPhoto);
+        setEditProfileData({
+          name: overrides?.name || me.name || 'Administrator',
+          email: overrides?.email || me.email || '',
+          contactNumber: overrides?.contactNumber || me.phone || '',
+          department: overrides?.department || me.department || 'Administration',
+          gender: overrides?.gender || me.gender || '',
+          bloodGroup: overrides?.bloodGroup || me.blood_group || '',
+          qualification: overrides?.qualification || '',
+          experience: overrides?.experience || '',
+          specialization: overrides?.specialization || '',
+          photoUrl: nextPhoto,
         });
       } catch (error) {
         console.error('Error loading admin profile:', error);
+        setAdminPhotoUrl(adminProfilePic);
       }
     };
 
@@ -103,6 +138,82 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
     setShowSuccess(false);
   };
 
+  const handleOpenEditModal = () => {
+    setEditProfileData({
+      name: profileData.name,
+      email: profileData.email,
+      contactNumber: profileData.contactNumber,
+      department: profileData.department,
+      gender: profileData.gender,
+      bloodGroup: profileData.bloodGroup,
+      qualification: profileData.qualification,
+      experience: profileData.experience,
+      specialization: profileData.specialization,
+      photoUrl: adminPhotoUrl || adminProfilePic,
+    });
+    setShowEditModal(true);
+  };
+
+  const handleSaveProfileEdit = async () => {
+    if (!editProfileData.name.trim()) {
+      return;
+    }
+
+    const nextProfile = {
+      ...profileData,
+      name: editProfileData.name.trim(),
+      email: editProfileData.email.trim(),
+      contactNumber: editProfileData.contactNumber,
+      department: editProfileData.department || 'Administration',
+      gender: editProfileData.gender,
+      bloodGroup: editProfileData.bloodGroup,
+      qualification: editProfileData.qualification,
+      experience: editProfileData.experience,
+      specialization: editProfileData.specialization,
+    };
+    const nextPhotoUrl = editProfileData.photoUrl?.trim() || adminProfilePic;
+
+    // Always persist editable admin profile fields locally so the UI is never blocked by backend-only constraints.
+    setProfileData(nextProfile);
+    setAdminPhotoUrl(nextPhotoUrl);
+    appStorage.setItem(
+      'admin_profile_overrides',
+      JSON.stringify({
+        ...nextProfile,
+        photoUrl: nextPhotoUrl,
+      }),
+    );
+
+    setIsSavingEdit(true);
+    try {
+      const updated = await authAPI.updateMe({
+        full_name: editProfileData.name.trim(),
+      });
+      if (updated?.name && updated.name !== nextProfile.name) {
+        const syncedProfile = {
+          ...nextProfile,
+          name: updated.name,
+        };
+        setProfileData(syncedProfile);
+        appStorage.setItem(
+          'admin_profile_overrides',
+          JSON.stringify({
+            ...syncedProfile,
+            photoUrl: nextPhotoUrl,
+          }),
+        );
+      }
+      setShowEditModal(false);
+    } catch (error) {
+      console.error('Failed to update profile:', error);
+      // Keep local changes instead of failing the entire edit flow when API update fails.
+      setShowEditModal(false);
+      alert('Profile updated locally. Server sync failed, please try again later.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-gradient-to-b from-gray-50 to-green-50 font-['Poppins',sans-serif] pb-8">
       {/* Header - Green Theme */}
@@ -118,6 +229,15 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
           
           {/* Action Buttons */}
           <div className="flex items-center gap-2">
+            {/* Change Password Button */}
+            <button
+              onClick={handleOpenEditModal}
+              className="w-10 h-10 rounded-full bg-white/20 hover:bg-white/30 flex items-center justify-center transition-colors active:scale-95"
+              title="Edit Profile"
+            >
+              <Pencil className="w-5 h-5 text-white" />
+            </button>
+
             {/* Change Password Button */}
             <button
               onClick={() => setShowPasswordModal(true)}
@@ -140,7 +260,11 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
               onClick={() => setShowPhotoModal(true)}
               className="w-32 h-32 rounded-full border-4 border-green-100 shadow-xl mb-4 bg-green-200 flex items-center justify-center hover:scale-105 transition-transform active:scale-95"
             >
-              <User className="w-16 h-16 text-green-700" />
+              <img
+                src={adminPhotoUrl || adminProfilePic}
+                alt={profileData.name}
+                className="w-full h-full rounded-full object-cover"
+              />
             </button>
 
             {/* Principal Badge */}
@@ -262,6 +386,114 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
       </div>
 
       {/* Password Change Modal */}
+      {showEditModal && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg p-6 max-h-[85vh] overflow-y-auto">
+            <h2 className="text-gray-900 mb-5">Edit Profile</h2>
+            <div className="space-y-4">
+              <input
+                type="text"
+                value={editProfileData.name}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, name: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Name"
+              />
+              <input
+                type="email"
+                value={editProfileData.email}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, email: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Email"
+              />
+              <input
+                type="text"
+                value={editProfileData.contactNumber}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, contactNumber: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Contact Number"
+              />
+              <input
+                type="text"
+                value={editProfileData.department}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, department: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Department"
+              />
+              <select
+                value={editProfileData.gender}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, gender: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-green-500"
+              >
+                <option value="">Select Gender</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Other">Other</option>
+              </select>
+              <select
+                value={editProfileData.bloodGroup}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, bloodGroup: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-green-500"
+              >
+                <option value="">Select Blood Group</option>
+                <option value="A+">A+</option>
+                <option value="A-">A-</option>
+                <option value="B+">B+</option>
+                <option value="B-">B-</option>
+                <option value="AB+">AB+</option>
+                <option value="AB-">AB-</option>
+                <option value="O+">O+</option>
+                <option value="O-">O-</option>
+              </select>
+              <input
+                type="text"
+                value={editProfileData.qualification}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, qualification: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Qualification"
+              />
+              <input
+                type="text"
+                value={editProfileData.specialization}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, specialization: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Specialization"
+              />
+              <input
+                type="text"
+                value={editProfileData.experience}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, experience: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Experience"
+              />
+              <input
+                type="text"
+                value={editProfileData.photoUrl}
+                onChange={(e) => setEditProfileData((prev) => ({ ...prev, photoUrl: e.target.value }))}
+                className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-green-500"
+                placeholder="Profile Photo URL"
+              />
+            </div>
+
+            <div className="flex gap-3 mt-6">
+              <button
+                onClick={() => setShowEditModal(false)}
+                className="flex-1 px-6 py-3 border border-gray-300 text-gray-700 rounded-xl hover:bg-gray-50 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveProfileEdit}
+                disabled={isSavingEdit}
+                className="flex-1 px-6 py-3 bg-green-600 text-white rounded-xl hover:bg-green-700 transition-colors disabled:opacity-70"
+              >
+                {isSavingEdit ? 'Saving...' : 'Save'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Password Change Modal */}
       {showPasswordModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md p-8 relative">
@@ -373,7 +605,7 @@ export function AdminProfilePage({ onBack, onLogout }: AdminProfilePageProps) {
       {/* Profile Photo Modal */}
       {showPhotoModal && (
         <ProfilePhotoModal
-          photoUrl={undefined}
+          photoUrl={adminPhotoUrl || adminProfilePic}
           userName={profileData.name}
           onClose={() => setShowPhotoModal(false)}
           themeColor="green"

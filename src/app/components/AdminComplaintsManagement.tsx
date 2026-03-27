@@ -22,6 +22,7 @@ import { StudentProfileModal } from './StudentProfileModal';
 
 interface AdminComplaintsManagementProps {
   onBack: () => void;
+  initialComplaintDbId?: number;
 }
 
 type ComplaintStatus = 'pending' | 'in-review' | 'resolved';
@@ -40,6 +41,7 @@ interface ComplaintMessage {
   sender: 'student' | 'admin';
   timestamp: string;
   senderName?: string;
+  senderUsername?: string;
   attachments?: ComplaintAttachment[];
 }
 
@@ -54,6 +56,8 @@ interface AdminComplaint {
   categoryName: string;
   attachments: ComplaintAttachment[];
   messages: ComplaintMessage[];
+  lastAdminActorName?: string;
+  lastAdminActorUsername?: string;
   studentCanReply: boolean;
   studentInfo: {
     name: string;
@@ -69,6 +73,22 @@ const formatStatus = (status: string): ComplaintStatus => {
   if (status === 'resolved') return 'resolved';
   if (status === 'in-review' || status === 'open' || status === 'assigned') return 'in-review';
   return 'pending';
+};
+
+const getAdminActorMeta = (username?: string) => {
+  const normalized = String(username || '').trim().toLowerCase();
+  if (normalized === 'admin2') {
+    return {
+      label: 'Second Admin',
+      dotClassName: 'bg-yellow-400',
+      textClassName: 'text-yellow-200',
+    };
+  }
+  return {
+    label: 'Admin',
+    dotClassName: 'bg-green-300',
+    textClassName: 'text-green-100',
+  };
 };
 
   const normalizeComplaint = (row: any): AdminComplaint => {
@@ -106,7 +126,8 @@ const formatStatus = (status: string): ComplaintStatus => {
         timestamp: msg.timestamp
           ? new Date(String(msg.timestamp)).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
           : created.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
-        senderName: msg.sender === 'admin' ? 'Admin Team' : studentName,
+        senderName: msg.sender === 'admin' ? String(msg.sender_name || msg.senderName || 'Admin Team') : studentName,
+        senderUsername: msg.sender === 'admin' ? String(msg.sender_username || msg.senderUsername || '') : '',
         attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
       }))
     : [
@@ -126,11 +147,15 @@ const formatStatus = (status: string): ComplaintStatus => {
                 sender: 'admin' as const,
                 timestamp: new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
                 senderName: 'Admin Team',
+                senderUsername: '',
                 attachments: adminMedia,
               },
             ]
           : []),
       ];
+  const latestAdminMessage = [...conversationMessages]
+    .reverse()
+    .find((message) => message.sender === 'admin');
 
   return {
     id: row.complaint_code || `CMP-${row.id}`,
@@ -143,6 +168,8 @@ const formatStatus = (status: string): ComplaintStatus => {
     categoryName: 'Complaint',
     attachments: studentAttachments,
     messages: conversationMessages,
+    lastAdminActorName: latestAdminMessage?.senderName || '',
+    lastAdminActorUsername: latestAdminMessage?.senderUsername || '',
     studentCanReply: Boolean(row.student_can_reply),
     studentInfo: {
       name: studentName,
@@ -155,7 +182,7 @@ const formatStatus = (status: string): ComplaintStatus => {
   };
 };
 
-export function AdminComplaintsManagement({ onBack }: AdminComplaintsManagementProps) {
+export function AdminComplaintsManagement({ onBack, initialComplaintDbId }: AdminComplaintsManagementProps) {
   const [view, setView] = useState<'list' | 'chat'>('list');
   const [selectedComplaint, setSelectedComplaint] = useState<AdminComplaint | null>(null);
   const [complaints, setComplaints] = useState<AdminComplaint[]>([]);
@@ -191,6 +218,14 @@ export function AdminComplaintsManagement({ onBack }: AdminComplaintsManagementP
     const interval = setInterval(() => void fetchComplaints(), 10000);
     return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (!initialComplaintDbId || complaints.length === 0) return;
+    const target = complaints.find((complaint) => complaint.dbId === initialComplaintDbId);
+    if (!target) return;
+    setSelectedComplaint(target);
+    setView('chat');
+  }, [initialComplaintDbId, complaints]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -334,6 +369,12 @@ export function AdminComplaintsManagement({ onBack }: AdminComplaintsManagementP
               {getStatusIcon(selectedComplaint.status)}
               {selectedComplaint.status.charAt(0).toUpperCase() + selectedComplaint.status.slice(1).replace('-', ' ')}
             </span>
+            {selectedComplaint.lastAdminActorName && (
+              <span className="px-3 py-1 rounded-full text-xs border font-medium bg-white/15 text-white border-white/30 flex items-center gap-1">
+                <span className={`h-2 w-2 rounded-full ${getAdminActorMeta(selectedComplaint.lastAdminActorUsername).dotClassName}`} />
+                {selectedComplaint.lastAdminActorName}
+              </span>
+            )}
             <span className={`px-3 py-1 rounded-full text-xs border font-medium ${selectedComplaint.studentCanReply ? 'bg-blue-100 text-blue-700 border-blue-300' : 'bg-amber-100 text-amber-700 border-amber-300'}`}>
               {selectedComplaint.studentCanReply ? 'Chat Enabled' : 'Chat Locked'}
             </span>
@@ -379,7 +420,12 @@ export function AdminComplaintsManagement({ onBack }: AdminComplaintsManagementP
 
                 <div className={`max-w-[75%] sm:max-w-[65%] rounded-2xl p-4 shadow-sm ${message.sender === 'admin' ? 'bg-gradient-to-r from-green-600 to-emerald-600 text-white' : 'bg-white text-gray-800 border border-gray-200'}`}>
                   {message.senderName && (
-                    <p className={`text-xs mb-1 ${message.sender === 'admin' ? 'text-green-100' : 'text-gray-500'}`}>{message.senderName}</p>
+                    <p className={`text-xs mb-1 flex items-center gap-1 ${message.sender === 'admin' ? getAdminActorMeta(message.senderUsername).textClassName : 'text-gray-500'}`}>
+                      {message.sender === 'admin' && (
+                        <span className={`h-2 w-2 rounded-full ${getAdminActorMeta(message.senderUsername).dotClassName}`} />
+                      )}
+                      {message.senderName}
+                    </p>
                   )}
                   <p className="text-sm whitespace-pre-wrap leading-relaxed">{message.text}</p>
 
@@ -607,6 +653,16 @@ export function AdminComplaintsManagement({ onBack }: AdminComplaintsManagementP
                       {complaint.status === 'in-review' ? 'Review' : complaint.status.charAt(0).toUpperCase() + complaint.status.slice(1)}
                     </span>
                   </div>
+
+                  {complaint.lastAdminActorName && (
+                    <div className="mb-2 flex items-center gap-1 text-[11px] text-gray-600">
+                      <span className={`h-2 w-2 rounded-full ${getAdminActorMeta(complaint.lastAdminActorUsername).dotClassName}`} />
+                      <span>
+                        {complaint.status === 'resolved' ? 'Resolved by ' : 'Updated by '}
+                        {complaint.lastAdminActorName}
+                      </span>
+                    </div>
+                  )}
 
                   <p className="text-sm text-gray-600 mb-3 line-clamp-2">{complaint.preview}</p>
 

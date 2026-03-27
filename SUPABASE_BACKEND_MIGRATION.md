@@ -12,6 +12,6 @@ Figma Make auto-detected `/supabase/functions` and attempted deployment to Supab
 - LocalStorage is only used as fallback cache when backend is unavailable.
 
 ## Deployment guidance
-1. Run backend separately (Docker/VM/Render/Railway/etc.).
+1. Run backend separately (Docker/VM/Render/etc.).
 2. Set frontend env: `VITE_API_BASE_URL=https://<your-backend>/api`.
 3. In Figma Make, disconnect Supabase integration if still connected to stop 403 deployment noise.

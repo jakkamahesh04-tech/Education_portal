@@ -6,6 +6,7 @@ import { COURSES, SEMESTERS } from '@/constants/departments';
 import { HolidayAttendanceCalendar } from './HolidayAttendanceCalendar';
 import { appStorage } from './';
 import { parseHeaderDate } from '../utils/headerDateTime';
+import { runAutomaticSemesterPromotion } from '../utils/semesterPromotion';
 import { facultyAPI } from '../api';
 import { subjectsAPI } from '../api';
 
@@ -417,6 +418,7 @@ export function AdminAcademicsManagement({ onBack }: AdminAcademicsManagementPro
   // Save academicYearData to appStorage whenever it changes
   useEffect(() => {
     appStorage.setItem('academic_year_data', JSON.stringify(academicYearData));
+    window.dispatchEvent(new CustomEvent('academicYearDataUpdated', { detail: academicYearData }));
   }, [academicYearData]);
 
   // Dispatch custom events when departments or sections change
@@ -665,6 +667,11 @@ export function AdminAcademicsManagement({ onBack }: AdminAcademicsManagementPro
     setEditingSemester(null);
     setTempStartDate('');
     setTempEndDate('');
+
+    // Re-check promotions immediately when semester schedule changes.
+    void runAutomaticSemesterPromotion().catch((error) => {
+      console.error('Failed to run automatic semester promotion after schedule update:', error);
+    });
   };
 
   const handleCancelEditSemester = () => {

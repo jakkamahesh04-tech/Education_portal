@@ -5,6 +5,7 @@ import { attendanceAPI, authAPI, timetableAPI } from '../api';
 import { getLocalDateISO } from '../utils/date';
 import { resolveHolidayBlock } from '../utils/holidayUtils';
 import { isMorningSession, normalizeDepartmentName } from '@/app/utils/departmentUtils';
+import { getCompletedSemesters } from '../utils/semesterPromotion';
 
 interface AttendanceOverviewPageProps {
   onBack: () => void;
@@ -68,7 +69,10 @@ function buildCurrentWeek(): DayChip[] {
 }
 
 export function AttendanceOverviewPage({ onBack }: AttendanceOverviewPageProps) {
+  const academicSemesters = [1, 2, 3, 4, 5, 6];
   const [showMonthlyCalendar, setShowMonthlyCalendar] = useState(false);
+  const [selectedSemesterForMonthlyView, setSelectedSemesterForMonthlyView] = useState<number | null>(null);
+  const [completedSemesters, setCompletedSemesters] = useState<number[]>([]);
   const [rows, setRows] = useState<AttendanceRow[]>([]);
   const [studentInfo, setStudentInfo] = useState<StudentInfo>({
     rollNumber: '',
@@ -80,6 +84,30 @@ export function AttendanceOverviewPage({ onBack }: AttendanceOverviewPageProps) 
   const [timetableRows, setTimetableRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [selectedDate, setSelectedDate] = useState(getLocalDateISO());
+
+  useEffect(() => {
+    const refreshCompletedSemesters = () => {
+      setCompletedSemesters(getCompletedSemesters());
+    };
+
+    refreshCompletedSemesters();
+
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === 'academic_year_data') {
+        refreshCompletedSemesters();
+      }
+    };
+    const handleAcademicYearUpdate = () => {
+      refreshCompletedSemesters();
+    };
+
+    window.addEventListener('storage', handleStorageChange);
+    window.addEventListener('academicYearDataUpdated', handleAcademicYearUpdate);
+    return () => {
+      window.removeEventListener('storage', handleStorageChange);
+      window.removeEventListener('academicYearDataUpdated', handleAcademicYearUpdate);
+    };
+  }, []);
 
   useEffect(() => {
     const load = async () => {
@@ -216,7 +244,12 @@ export function AttendanceOverviewPage({ onBack }: AttendanceOverviewPageProps) 
   }, [rows, selectedDate, selectedHolidayData, studentInfo, timetableRows]);
 
   if (showMonthlyCalendar) {
-    return <MonthlyAttendanceCalendar onBack={() => setShowMonthlyCalendar(false)} />;
+    return (
+      <MonthlyAttendanceCalendar
+        onBack={() => setShowMonthlyCalendar(false)}
+        initialSemester={selectedSemesterForMonthlyView}
+      />
+    );
   }
 
   const selectedDateLabel = parseLocalISODate(selectedDate).toLocaleDateString('en-US', {
@@ -265,13 +298,42 @@ export function AttendanceOverviewPage({ onBack }: AttendanceOverviewPageProps) 
               Daily
             </button>
             <button
-              onClick={() => setShowMonthlyCalendar(true)}
+              onClick={() => {
+                setSelectedSemesterForMonthlyView(null);
+                setShowMonthlyCalendar(true);
+              }}
               className="px-8 py-3 rounded-full text-sm font-medium text-gray-700 hover:bg-gray-50"
             >
               Monthly
             </button>
           </div>
         </div>
+
+        {academicSemesters.length > 0 && (
+          <div className="flex flex-wrap items-center justify-center gap-2 mb-6">
+            {academicSemesters.map((semesterNumber) => {
+              const enabled = completedSemesters.includes(semesterNumber);
+              return (
+                <button
+                  key={semesterNumber}
+                  onClick={() => {
+                    if (!enabled) return;
+                    setSelectedSemesterForMonthlyView(semesterNumber);
+                    setShowMonthlyCalendar(true);
+                  }}
+                  disabled={!enabled}
+                  className={`rounded-full border px-4 py-2 text-sm transition-colors ${
+                    enabled
+                      ? 'border-blue-200 bg-white text-blue-700 hover:bg-blue-50'
+                      : 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                  }`}
+                >
+                  Semester {semesterNumber}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 mb-6">
           {weekDays.map((day) => {

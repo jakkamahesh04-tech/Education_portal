@@ -161,7 +161,7 @@ export function LoginPortal({ onLogin }: LoginPortalProps) {
       case 'lecturer':
         return 'Enter your user ID (e.g., lecturer123)';
       case 'admin':
-        return 'Enter your user ID (e.g., Admin1)';
+        return 'Enter your user ID (e.g., admin or admin2)';
     }
   };
 

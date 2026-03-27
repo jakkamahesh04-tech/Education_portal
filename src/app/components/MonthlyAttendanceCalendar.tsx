@@ -5,9 +5,11 @@ import { attendanceAPI, authAPI, timetableAPI } from '../api';
 import { appStorage } from './';
 import { resolveHolidayBlock } from '../utils/holidayUtils';
 import { getLocalDateISO } from '../utils/date';
+import { getAcademicSemesterSchedule, getCompletedSemesters } from '../utils/semesterPromotion';
 
 interface MonthlyAttendanceCalendarProps {
   onBack: () => void;
+  initialSemester?: number | null;
 }
 
 interface Period {
@@ -23,7 +25,8 @@ interface DateAttendance {
   periods: Period[];
 }
 
-export function MonthlyAttendanceCalendar({ onBack }: MonthlyAttendanceCalendarProps) {
+export function MonthlyAttendanceCalendar({ onBack, initialSemester = null }: MonthlyAttendanceCalendarProps) {
+  const academicSemesters = [1, 2, 3, 4, 5, 6];
   // Get current date for default display
   const today = new Date();
   const [currentMonth, setCurrentMonth] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
@@ -38,6 +41,61 @@ export function MonthlyAttendanceCalendar({ onBack }: MonthlyAttendanceCalendarP
     semester: '1',
     department: 'BCA',
   });
+  const [completedSemesters, setCompletedSemesters] = useState<number[]>([]);
+  const [selectedSemester, setSelectedSemester] = useState<number | null>(null);
+
+  const jumpToSemesterStartMonth = React.useCallback((semesterNumber: number) => {
+    const schedule = getAcademicSemesterSchedule();
+    const startDateValue = schedule[String(semesterNumber)]?.startDate;
+    if (!startDateValue) return;
+
+    const startDate = new Date(startDateValue);
+    if (Number.isNaN(startDate.getTime())) return;
+
+    setCurrentMonth(new Date(startDate.getFullYear(), startDate.getMonth(), 1));
+  }, []);
+
+  useEffect(() => {
+    const refreshCompletedSemesters = () => {
+      const completed = getCompletedSemesters();
+      setCompletedSemesters(completed);
+
+      if (completed.length === 0) {
+        setSelectedSemester(null);
+        return;
+      }
+
+      const preferredSemester =
+        initialSemester && completed.includes(initialSemester)
+          ? initialSemester
+          : completed[completed.length - 1];
+
+      setSelectedSemester((prev) => (prev && completed.includes(prev) ? prev : preferredSemester));
+    };
+
+    refreshCompletedSemesters();
+
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === 'academic_year_data') {
+        refreshCompletedSemesters();
+      }
+    };
+    const handleAcademicYearUpdate = () => {
+      refreshCompletedSemesters();
+    };
+
+    window.addEventListener('storage', handleStorageChange);
+    window.addEventListener('academicYearDataUpdated', handleAcademicYearUpdate);
+    return () => {
+      window.removeEventListener('storage', handleStorageChange);
+      window.removeEventListener('academicYearDataUpdated', handleAcademicYearUpdate);
+    };
+  }, [initialSemester]);
+
+  useEffect(() => {
+    if (!selectedSemester) return;
+    jumpToSemesterStartMonth(selectedSemester);
+  }, [selectedSemester, jumpToSemesterStartMonth]);
 
   // Listen for appStorage changes to refresh calendar when admin updates holidays
   useEffect(() => {
@@ -394,6 +452,34 @@ export function MonthlyAttendanceCalendar({ onBack }: MonthlyAttendanceCalendarP
       {/* Main Content */}
       <div className="flex-1 p-4 sm:p-6 flex items-center justify-center">
         <div className="w-full max-w-5xl">
+          {academicSemesters.length > 0 && (
+            <div className="flex flex-wrap justify-center gap-2 mb-5">
+              {academicSemesters.map((semesterNumber) => {
+                const active = semesterNumber === selectedSemester;
+                const enabled = completedSemesters.includes(semesterNumber);
+                return (
+                  <button
+                    key={semesterNumber}
+                    onClick={() => {
+                      if (!enabled) return;
+                      setSelectedSemester(semesterNumber);
+                    }}
+                    disabled={!enabled}
+                    className={`rounded-full px-4 py-2 text-sm transition-colors ${
+                      active
+                        ? 'bg-blue-600 text-white shadow-sm'
+                        : enabled
+                        ? 'bg-white text-blue-700 border border-blue-200 hover:bg-blue-50'
+                        : 'bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed'
+                    }`}
+                  >
+                    Semester {semesterNumber}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* Month Selector */}
           <div className="flex items-center justify-center gap-4 sm:gap-8 mb-6">
             <button

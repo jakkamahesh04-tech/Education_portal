@@ -1,6 +1,7 @@
 node_modules/
 backend/venv/
-backend/__pycache__/
+**/__pycache__/
+*.pyc
 backend/.pytest_cache/
 backend/*.log
 *.log
@@ -16,3 +17,4 @@ ngrok.yml
 cloudflared.exe
 cloudflared-windows-amd64.exe
 cloudflared*.log
+backend/tmp_cookie.txt

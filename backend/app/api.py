@@ -14,6 +14,7 @@ from app.core.db import get_db
 from app.core.deps import get_current_user, require_roles
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models import (
+    AdminNotification,
     AttendanceRecord,
     BloodBankEntry,
     Complaint,
@@ -72,6 +73,63 @@ COMPLAINT_TRANSITIONS = {
     'in-review': {'resolved'},
     'resolved': set(),
 }
+
+def _record_attendance_history(
+    db: Session,
+    *,
+    attendance_record_id: int | None,
+    student_roll_number: str,
+    attendance_date: date,
+    period_number: int,
+    previous_subject: str | None,
+    new_subject: str | None,
+    previous_status: str | None,
+    new_status: str | None,
+    changed_by: int | None,
+    change_source: str,
+) -> None:
+    db.execute(
+        text(
+            """
+            INSERT INTO attendance_history (
+                attendance_record_id,
+                student_roll_number,
+                attendance_date,
+                period_number,
+                previous_subject,
+                new_subject,
+                previous_status,
+                new_status,
+                changed_by,
+                change_source
+            )
+            VALUES (
+                :attendance_record_id,
+                :student_roll_number,
+                :attendance_date,
+                :period_number,
+                :previous_subject,
+                :new_subject,
+                :previous_status,
+                :new_status,
+                :changed_by,
+                :change_source
+            )
+            """
+        ),
+        {
+            'attendance_record_id': attendance_record_id,
+            'student_roll_number': student_roll_number,
+            'attendance_date': attendance_date,
+            'period_number': period_number,
+            'previous_subject': previous_subject,
+            'new_subject': new_subject,
+            'previous_status': previous_status,
+            'new_status': new_status,
+            'changed_by': changed_by,
+            'change_source': change_source,
+        },
+    )
 
 
 def _record_complaint_message(db: Session, complaint_id: int, sender_id: int | None, message: str) -> int | None:
@@ -324,6 +382,82 @@ def me(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return serialize_user(db, user)
 
 
+@api.get('/admin/notifications')
+def list_admin_notifications(
+    limit: int = 30,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(Role.admin)),
+):
+    safe_limit = max(1, min(limit, 100))
+    rows = (
+        db.query(AdminNotification, User)
+        .join(User, User.id == AdminNotification.actor_user_id)
+        .filter(AdminNotification.recipient_user_id == user.id)
+        .order_by(AdminNotification.created_at.desc(), AdminNotification.id.desc())
+        .limit(safe_limit)
+        .all()
+    )
+    unread_count = (
+        db.query(AdminNotification)
+        .filter(
+            AdminNotification.recipient_user_id == user.id,
+            AdminNotification.is_read.is_(False),
+        )
+        .count()
+    )
+    return {
+        'unread_count': unread_count,
+        'items': [
+            {
+                'id': row.id,
+                'actor_user_id': row.actor_user_id,
+                'actor_username': actor.username,
+                'actor_name': actor.full_name,
+                'action_method': row.action_method,
+                'action_path': row.action_path,
+                'action_label': row.action_label,
+                'is_read': row.is_read,
+                'created_at': row.created_at,
+            }
+            for row, actor in rows
+        ],
+    }
+
+
+@api.put('/admin/notifications/{notification_id}/read')
+def mark_admin_notification_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(Role.admin)),
+):
+    row = (
+        db.query(AdminNotification)
+        .filter(
+            AdminNotification.id == notification_id,
+            AdminNotification.recipient_user_id == user.id,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail='Notification not found')
+    row.is_read = True
+    db.commit()
+    return {'success': True}
+
+
+@api.put('/admin/notifications/read-all')
+def mark_all_admin_notifications_read(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(Role.admin)),
+):
+    db.query(AdminNotification).filter(
+        AdminNotification.recipient_user_id == user.id,
+        AdminNotification.is_read.is_(False),
+    ).update({'is_read': True})
+    db.commit()
+    return {'success': True}
+
+
 @api.put('/auth/me', response_model=UserOut)
 def update_me(payload: ProfileUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if payload.full_name is not None:
@@ -415,7 +549,14 @@ def reset_password(payload: PasswordResetConfirm, db: Session = Depends(get_db))
 
 
 @api.get('/students')
-def list_students(db: Session = Depends(get_db), _: User = Depends(require_roles(Role.admin, Role.faculty)), course: str | None = None, semester: str | None = None, section: str | None = None):
+def list_students(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles(Role.admin, Role.faculty)),
+    course: str | None = None,
+    semester: str | None = None,
+    section: str | None = None,
+    academic_year: str | None = None,
+):
     q = db.query(Student, User).join(User, Student.user_id == User.id)
     if course:
         q = q.filter(Student.course == course)
@@ -423,6 +564,8 @@ def list_students(db: Session = Depends(get_db), _: User = Depends(require_roles
         q = q.filter(Student.semester == semester)
     if section:
         q = q.filter(Student.section == section)
+    if academic_year:
+        q = q.filter(Student.academic_year == academic_year)
     return [
         {
             'id': s.id,
@@ -837,6 +980,54 @@ def list_attendance(db: Session = Depends(get_db), _: User = Depends(get_current
     return db.query(AttendanceRecord).all()
 
 
+@api.get('/attendance/history')
+def list_attendance_history(
+    course: str | None = None,
+    semester: str | None = None,
+    academic_year: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles(Role.admin)),
+):
+    rows = db.execute(
+        text(
+            """
+            SELECT
+              h.id,
+              h.attendance_record_id,
+              h.student_roll_number,
+              h.attendance_date,
+              h.period_number,
+              h.previous_subject,
+              h.new_subject,
+              h.previous_status,
+              h.new_status,
+              h.changed_by,
+              h.change_source,
+              h.changed_at,
+              u.full_name AS changed_by_name,
+              s.course,
+              s.semester,
+              s.section
+            FROM attendance_history h
+            LEFT JOIN users u ON u.id = h.changed_by
+            LEFT JOIN students s
+              ON s.roll_number = h.student_roll_number
+              OR s.register_number = h.student_roll_number
+            WHERE (:course IS NULL OR s.course = :course OR s.department = :course)
+              AND (:semester IS NULL OR s.semester = :semester)
+              AND (:academic_year IS NULL OR s.academic_year = :academic_year)
+            ORDER BY h.changed_at DESC, h.id DESC
+            """
+        ),
+        {
+            'course': course,
+            'semester': semester,
+            'academic_year': academic_year,
+        },
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
 @api.post('/attendance/bulk')
 def mark_attendance_bulk(payload: AttendanceBulkIn, db: Session = Depends(get_db), user: User = Depends(require_roles(Role.admin, Role.faculty))):
     affected = 0
@@ -852,13 +1043,44 @@ def mark_attendance_bulk(payload: AttendanceBulkIn, db: Session = Depends(get_db
         )
         if existing:
             for row in existing:
+                previous_subject = row.subject
+                previous_status = row.status
                 row.subject = record.subject
                 row.status = record.status
                 row.marked_by = user.id
+                if previous_subject != row.subject or previous_status != row.status:
+                    _record_attendance_history(
+                        db,
+                        attendance_record_id=int(row.id),
+                        student_roll_number=row.student_roll_number,
+                        attendance_date=row.date,
+                        period_number=int(row.period_number),
+                        previous_subject=previous_subject,
+                        new_subject=row.subject,
+                        previous_status=previous_status,
+                        new_status=row.status,
+                        changed_by=user.id,
+                        change_source='bulk_update',
+                    )
                 affected += 1
             continue
 
-        db.add(AttendanceRecord(**record.model_dump(), marked_by=user.id))
+        new_row = AttendanceRecord(**record.model_dump(), marked_by=user.id)
+        db.add(new_row)
+        db.flush()
+        _record_attendance_history(
+            db,
+            attendance_record_id=int(new_row.id),
+            student_roll_number=new_row.student_roll_number,
+            attendance_date=new_row.date,
+            period_number=int(new_row.period_number),
+            previous_subject=None,
+            new_subject=new_row.subject,
+            previous_status=None,
+            new_status=new_row.status,
+            changed_by=user.id,
+            change_source='created',
+        )
         affected += 1
 
     db.commit()
@@ -1133,11 +1355,26 @@ def delete_material(material_id: int, db: Session = Depends(get_db), _: User = D
 
 
 @api.put('/attendance/{record_id}')
-def update_attendance(record_id: int, payload: AttendanceUpdate, db: Session = Depends(get_db), _: User = Depends(require_roles(Role.admin))):
+def update_attendance(record_id: int, payload: AttendanceUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(Role.admin))):
     row = db.query(AttendanceRecord).filter(AttendanceRecord.id == record_id).first()
     if not row:
         raise HTTPException(status_code=404, detail='Not found')
+    previous_status = row.status
     row.status = payload.status
+    if previous_status != row.status:
+        _record_attendance_history(
+            db,
+            attendance_record_id=int(row.id),
+            student_roll_number=row.student_roll_number,
+            attendance_date=row.date,
+            period_number=int(row.period_number),
+            previous_subject=row.subject,
+            new_subject=row.subject,
+            previous_status=previous_status,
+            new_status=row.status,
+            changed_by=user.id,
+            change_source='direct_update',
+        )
     db.commit()
     return row
 
@@ -1183,6 +1420,8 @@ def list_complaints(db: Session = Depends(get_db), user: User = Depends(get_curr
                 {
                     'id': f's-{row.get("id")}',
                     'sender': 'student',
+                    'sender_name': row.get('student_name') or row.get('student_username') or 'Student',
+                    'sender_username': row.get('student_username'),
                     'text': row.get('description') or '',
                     'timestamp': row.get('created_at').isoformat() if row.get('created_at') else datetime.utcnow().isoformat(),
                     'attachments': student_attachments or [],
@@ -1193,6 +1432,8 @@ def list_complaints(db: Session = Depends(get_db), user: User = Depends(get_curr
                     {
                         'id': f'a-{row.get("id")}',
                         'sender': 'admin',
+                        'sender_name': 'Admin Team',
+                        'sender_username': None,
                         'text': row.get('reply') or '',
                         'timestamp': datetime.utcnow().isoformat(),
                         'attachments': admin_attachments or [],
@@ -1215,6 +1456,8 @@ def create_complaint(payload: ComplaintIn, db: Session = Depends(get_db), user: 
         {
             'id': f's-{int(datetime.utcnow().timestamp() * 1000)}',
             'sender': 'student',
+            'sender_name': user.full_name,
+            'sender_username': user.username,
             'text': payload.description,
             'timestamp': datetime.utcnow().isoformat(),
             'attachments': payload.attachments or [],
@@ -1269,6 +1512,8 @@ def reply_complaint(complaint_id: int, payload: ComplaintUpdate, db: Session = D
                 {
                     'id': f'a-{int(datetime.utcnow().timestamp() * 1000)}',
                     'sender': 'admin',
+                    'sender_name': user.full_name,
+                    'sender_username': user.username,
                     'text': payload.reply or '',
                     'timestamp': datetime.utcnow().isoformat(),
                     'attachments': payload.attachments or [],
@@ -1286,6 +1531,8 @@ def reply_complaint(complaint_id: int, payload: ComplaintUpdate, db: Session = D
                 {
                     'id': f's-{int(datetime.utcnow().timestamp() * 1000)}',
                     'sender': 'student',
+                    'sender_name': user.full_name,
+                    'sender_username': user.username,
                     'text': payload.reply or '',
                     'timestamp': datetime.utcnow().isoformat(),
                     'attachments': payload.attachments or [],
@@ -1318,33 +1565,78 @@ def reply_complaint(complaint_id: int, payload: ComplaintUpdate, db: Session = D
 
 
 @api.put('/complaints/{complaint_id}/status')
-def update_complaint_status(complaint_id: int, payload: ComplaintUpdate, db: Session = Depends(get_db), _: User = Depends(require_roles(Role.admin))):
+def update_complaint_status(complaint_id: int, payload: ComplaintUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(Role.admin))):
     row = db.query(Complaint).filter(Complaint.id == complaint_id).first()
     if not row:
         raise HTTPException(status_code=404, detail='Not found')
     if payload.status is None and payload.student_can_reply is None:
         raise HTTPException(status_code=400, detail='status or student_can_reply is required')
+    try:
+        conversation = json.loads(row.conversation or '[]')
+        if not isinstance(conversation, list):
+            conversation = []
+    except Exception:
+        conversation = []
+
+    change_notes: list[str] = []
     if payload.status is not None:
         requested_status = validate_complaint_status(payload.status)
         current_status = normalize_complaint_status(row.status)
         validate_complaint_transition(current_status, requested_status)
         row.status = requested_status
+        change_notes.append(f'Status updated to {requested_status}')
         if requested_status == 'resolved':
             row.student_can_reply = False
+            change_notes.append('Student chat disabled')
     if payload.student_can_reply is not None and normalize_complaint_status(row.status) != 'resolved':
         row.student_can_reply = bool(payload.student_can_reply)
+        change_notes.append(
+            'Student chat enabled' if row.student_can_reply else 'Student chat disabled'
+        )
+
+    if change_notes:
+        conversation.append(
+            {
+                'id': f'a-{int(datetime.utcnow().timestamp() * 1000)}',
+                'sender': 'admin',
+                'sender_name': user.full_name,
+                'sender_username': user.username,
+                'text': '. '.join(change_notes),
+                'timestamp': datetime.utcnow().isoformat(),
+                'attachments': [],
+            }
+        )
+        row.conversation = json.dumps(conversation)
     db.commit()
     return row
 
 
 @api.put('/complaints/{complaint_id}/assign')
-def assign_complaint(complaint_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles(Role.admin))):
+def assign_complaint(complaint_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles(Role.admin))):
     row = db.query(Complaint).filter(Complaint.id == complaint_id).first()
     if not row:
         raise HTTPException(status_code=404, detail='Not found')
     current_status = normalize_complaint_status(row.status)
     validate_complaint_transition(current_status, 'in-review')
     row.status = 'in-review'
+    try:
+        conversation = json.loads(row.conversation or '[]')
+        if not isinstance(conversation, list):
+            conversation = []
+    except Exception:
+        conversation = []
+    conversation.append(
+        {
+            'id': f'a-{int(datetime.utcnow().timestamp() * 1000)}',
+            'sender': 'admin',
+            'sender_name': user.full_name,
+            'sender_username': user.username,
+            'text': 'Complaint assigned and moved to in-review',
+            'timestamp': datetime.utcnow().isoformat(),
+            'attachments': [],
+        }
+    )
+    row.conversation = json.dumps(conversation)
     db.commit()
     return row
 

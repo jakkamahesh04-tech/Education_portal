@@ -21,7 +21,14 @@ import {
   CheckSquare,
   Calendar,
   Droplet,
+  Settings,
+  Database,
+  Download,
+  Bell,
 } from 'lucide-react';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import * as XLSX from 'xlsx';
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { ProfileAvatar } from './ProfileAvatar';
 import { AdminProfilePage } from './AdminProfilePage';
@@ -42,7 +49,20 @@ import { AdminAttendanceSystem } from './AdminAttendanceSystem';
 import { AdminTimetableManagement } from './AdminTimetableManagement';
 import { AdminFacultyTimetablePage } from './AdminFacultyTimetablePage';
 import { permissionsData, PermissionRequest } from '../data/permissions';
-import { noticesAPI, studentsAPI, facultyAPI, permissionsAPI, complaintsAPI, attendanceAPI } from '../api';
+import {
+  noticesAPI,
+  studentsAPI,
+  facultyAPI,
+  permissionsAPI,
+  complaintsAPI,
+  attendanceAPI,
+  linksAPI,
+  quotesAPI,
+  timetableAPI,
+  subjectsAPI,
+  bloodbankAPI,
+  adminNotificationsAPI,
+} from '../api';
 import { AdminLinksManagement } from './AdminLinksManagement';
 import { AdminBloodBank } from './AdminBloodBank';
 import { AdminFacultyAttendance } from './AdminFacultyAttendance';
@@ -51,15 +71,184 @@ import { QuoteManagementPage } from './QuoteManagementPage';
 import { HolidayAttendanceCalendar } from './HolidayAttendanceCalendar';
 import { appStorage } from './';
 import { formatHeaderDate } from '../utils/headerDateTime';
+import { runAutomaticSemesterPromotion } from '../utils/semesterPromotion';
+import { COURSES } from '../../constants/departments';
+import adminProfilePic from '../../adminprofilepic.jpg';
 
 interface AdminDashboardProps {
   onLogout: () => void;
 }
 
-type MenuSection = 'dashboard' | 'user-management' | 'academics' | 'links' | 'blood-bank' | 'quote';
+type MenuSection = 'dashboard' | 'user-management' | 'academics' | 'links' | 'blood-bank' | 'quote' | 'settings';
+
+type BackupDatasetMap = Record<string, any[]>;
+type AdminNotificationItem = {
+  id: number;
+  actor_user_id: number;
+  actor_username: string;
+  actor_name: string;
+  action_method: string;
+  action_path: string;
+  action_label: string;
+  is_read: boolean;
+  created_at: string;
+};
+type DownloadPeriodOption = {
+  label: string;
+  months: number;
+};
+
+const DOWNLOAD_PERIOD_OPTIONS: DownloadPeriodOption[] = [
+  { label: 'Last Month', months: 1 },
+  { label: 'Last 3 Months', months: 3 },
+  { label: 'Last 6 Months', months: 6 },
+  { label: 'Last 12 Months', months: 12 },
+];
+const PRIMARY_ADMIN_USERNAME = 'admin';
+const SECOND_ADMIN_USERNAME = 'admin2';
+
+const buildAcademicYearOptions = () => {
+  const currentYear = new Date().getFullYear();
+  return Array.from({ length: 6 }, (_, index) => {
+    const startYear = currentYear - 2 + index;
+    return `${startYear}-${startYear + 1}`;
+  });
+};
+
+const ACADEMIC_YEAR_OPTIONS = buildAcademicYearOptions();
+
+const formatDownloadTimestamp = () => {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+};
+
+const normalizeCellValue = (value: unknown): string => {
+  if (value === null || value === undefined || value === '') return '-';
+  if (Array.isArray(value)) return value.join(', ');
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+};
+
+const downloadFile = (filename: string, content: BlobPart, mimeType: string) => {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+};
+
+const buildPdfColumns = (records: any[], preferredKeys: string[]) => {
+  const availableKeys = preferredKeys.filter((key) => records.some((record) => record && record[key] !== undefined && record[key] !== null && record[key] !== ''));
+  if (availableKeys.length > 0) return availableKeys.slice(0, 6);
+
+  const fallbackKeys = Array.from(
+    new Set(
+      records.flatMap((record) =>
+        record && typeof record === 'object' ? Object.keys(record) : [],
+      ),
+    ),
+  );
+  return fallbackKeys.slice(0, 6);
+};
+
+const formatPdfDate = (value: unknown) => {
+  const parsed = parseRecordDate(value);
+  if (!parsed) return normalizeCellValue(value);
+  return parsed.toLocaleDateString('en-CA');
+};
+
+const formatAttendanceDisplayDate = (value: unknown) => {
+  const parsed = parseRecordDate(value);
+  if (!parsed) return normalizeCellValue(value);
+  return parsed.toLocaleDateString('en-GB');
+};
+
+const formatAttendanceDay = (value: unknown) => {
+  const parsed = parseRecordDate(value);
+  if (!parsed) return '-';
+  return parsed.toLocaleDateString('en-US', { weekday: 'long' });
+};
+
+const parseRecordDate = (value: unknown): Date | null => {
+  if (!value) return null;
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value;
+
+  const parsed = new Date(String(value));
+  if (!Number.isNaN(parsed.getTime())) return parsed;
+
+  return null;
+};
+
+const filterRecordsByMonths = (records: any[], months: number, dateKeys: string[]) => {
+  const cutoffDate = new Date();
+  cutoffDate.setMonth(cutoffDate.getMonth() - months);
+
+  return records.filter((record) => {
+    const matchedDate = dateKeys
+      .map((key) => parseRecordDate(record?.[key]))
+      .find((value) => value !== null);
+
+    if (!matchedDate) return true;
+    return matchedDate >= cutoffDate;
+  });
+};
+
+const getAdminActorMeta = (username: string) => {
+  const normalized = username.trim().toLowerCase();
+  if (normalized === SECOND_ADMIN_USERNAME) {
+    return {
+      label: 'Second Admin',
+      dotClassName: 'bg-yellow-400',
+      chipClassName: 'bg-yellow-100 text-yellow-800',
+    };
+  }
+  return {
+    label: 'Admin',
+    dotClassName: 'bg-green-400',
+    chipClassName: 'bg-green-100 text-green-800',
+  };
+};
+
+const buildReadableActionFromPath = (method: string, path: string, fallbackLabel: string) => {
+  const cleanPath = String(path || '').replace('/api/', '');
+  const segments = cleanPath.split('/').filter(Boolean);
+  const root = segments[0] || '';
+  const idSegment = segments.find((segment) => /^\d+$/.test(segment));
+  const withId = (label: string) => (idSegment ? `${label} (ID: ${idSegment})` : label);
+  const upperMethod = String(method || '').toUpperCase();
+
+  if (root === 'complaints' && segments[2] === 'status' && upperMethod === 'PUT') return withId('Updated complaint status');
+  if (root === 'complaints' && segments[2] === 'reply' && upperMethod === 'POST') return withId('Added complaint reply');
+  if (root === 'permissions' && segments[2] === 'review' && upperMethod === 'PUT') return withId('Reviewed permission request');
+  if (root === 'students' && upperMethod === 'PUT') return withId('Updated student profile');
+  if (root === 'students' && upperMethod === 'POST') return 'Registered a student';
+  if (root === 'students' && upperMethod === 'DELETE') return withId('Deleted student profile');
+  if (root === 'faculty' && upperMethod === 'PUT') return withId('Updated faculty profile');
+  if (root === 'faculty' && upperMethod === 'POST') return 'Registered a faculty member';
+  if (root === 'faculty' && upperMethod === 'DELETE') return withId('Deleted faculty profile');
+  if (root === 'attendance' && segments[1] === 'bulk' && upperMethod === 'POST') return 'Bulk updated attendance';
+  if (root === 'attendance' && upperMethod === 'PUT') return withId('Updated attendance record');
+  if (root === 'notices' && upperMethod === 'POST') return 'Created notice';
+  if (root === 'notices' && upperMethod === 'PUT') return withId('Updated notice');
+  if (root === 'notices' && upperMethod === 'DELETE') return withId('Deleted notice');
+  if (root === 'timetable' && segments[1] === 'slot' && upperMethod === 'POST') return 'Created timetable slot';
+  if (root === 'timetable' && segments[1] === 'slot' && upperMethod === 'PUT') return withId('Updated timetable slot');
+  if (root === 'timetable' && segments[1] === 'slot' && upperMethod === 'DELETE') return withId('Deleted timetable slot');
+
+  return fallbackLabel || `${upperMethod} ${path}`;
+};
 
 export function AdminDashboard({ onLogout }: AdminDashboardProps) {
   const [showSidebar, setShowSidebar] = useState(false);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [notifications, setNotifications] = useState<AdminNotificationItem[]>([]);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
+  const [notificationComplaintId, setNotificationComplaintId] = useState<number | null>(null);
   const [liveHeaderTime, setLiveHeaderTime] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   );
@@ -91,6 +280,13 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
   const [showAcademicsManagement, setShowAcademicsManagement] = useState(false);
   const [showQuoteManagement, setShowQuoteManagement] = useState(false);
   const [showHolidayCalendar, setShowHolidayCalendar] = useState(false);
+  const [isBackingUpData, setIsBackingUpData] = useState(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [showDownloadOptions, setShowDownloadOptions] = useState(false);
+  const [selectedArchiveCourse, setSelectedArchiveCourse] = useState<string>(COURSES[0]);
+  const [selectedArchiveAcademicYear, setSelectedArchiveAcademicYear] = useState<string>(ACADEMIC_YEAR_OPTIONS[0]);
+  const [isArchivingSemesterData, setIsArchivingSemesterData] = useState(false);
+  const [isExportingArchiveExcel, setIsExportingArchiveExcel] = useState(false);
   const [totalStudents, setTotalStudents] = useState(0);
   const [totalFaculty, setTotalFaculty] = useState(0);
   const [permissions, setPermissions] = useState<PermissionRequest[]>([]);
@@ -178,6 +374,44 @@ const [attendanceRefreshTrigger, setAttendanceRefreshTrigger] = useState(0);
     return () => {
       clearInterval(interval);
       window.removeEventListener('complaintUpdated', handleComplaintsUpdate);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    void loadAdminNotifications();
+    const interval = setInterval(() => {
+      void loadAdminNotifications();
+    }, 8000);
+    return () => clearInterval(interval);
+  }, []);
+
+  React.useEffect(() => {
+    const runPromotion = async () => {
+      try {
+        const result = await runAutomaticSemesterPromotion();
+        if (result.promotedCount > 0) {
+          console.log(`Auto-promoted ${result.promotedCount} student(s) to next semester.`);
+          window.dispatchEvent(new Event('studentsUpdated'));
+        }
+      } catch (error) {
+        console.error('Automatic semester promotion failed:', error);
+      }
+    };
+
+    void runPromotion();
+
+    const intervalId = window.setInterval(() => {
+      void runPromotion();
+    }, 60 * 60 * 1000);
+
+    const handleFocus = () => {
+      void runPromotion();
+    };
+    window.addEventListener('focus', handleFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
     };
   }, []);
 
@@ -301,6 +535,18 @@ React.useEffect(() => {
     }
   };
 
+  const loadAdminNotifications = async () => {
+    try {
+      const payload = await adminNotificationsAPI.getAll(200);
+      setNotifications(Array.isArray(payload?.items) ? payload.items : []);
+      setUnreadNotificationCount(Number(payload?.unread_count || 0));
+    } catch (error) {
+      console.error('Failed to load admin notifications:', error);
+      setNotifications([]);
+      setUnreadNotificationCount(0);
+    }
+  };
+
   const normalizeAudience = (raw: unknown): 'students' | 'faculty' | 'all' => {
     const value = String(raw || '').trim().toLowerCase();
     if (value === 'students' || value === 'student') return 'students';
@@ -338,21 +584,153 @@ React.useEffect(() => {
     }
   };
 
-  // Get current admin user name
-  const getAdminName = () => {
+  const getCurrentAdmin = () => {
     const currentUser = appStorage.getItem('current_user');
     if (currentUser) {
       try {
-        const user = JSON.parse(currentUser);
-        return user.name || 'Admin';
+        return JSON.parse(currentUser);
       } catch (error) {
-        console.error('Error loading admin name:', error);
+        console.error('Error loading current admin:', error);
       }
     }
-    return 'Admin';
+    return null;
   };
 
-  const adminName = getAdminName();
+  const currentAdmin = getCurrentAdmin();
+  const adminName = currentAdmin?.name || 'Admin';
+  const adminProfileImage = currentAdmin?.avatar_url || currentAdmin?.profile_picture || adminProfilePic;
+  const adminUsername = String(currentAdmin?.userId || currentAdmin?.username || PRIMARY_ADMIN_USERNAME);
+  const adminActorMeta = getAdminActorMeta(adminUsername);
+  const showNotificationBell = adminUsername.trim().toLowerCase() === PRIMARY_ADMIN_USERNAME;
+
+  const handleMarkNotificationRead = async (notificationId: number) => {
+    try {
+      await adminNotificationsAPI.markRead(notificationId);
+      await loadAdminNotifications();
+    } catch (error) {
+      console.error('Failed to mark notification as read:', error);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    try {
+      await adminNotificationsAPI.markAllRead();
+      await loadAdminNotifications();
+    } catch (error) {
+      console.error('Failed to mark all notifications as read:', error);
+    }
+  };
+
+  const resetAdminViews = () => {
+    setShowProfile(false);
+    setShowPermissionManagement(false);
+    setShowNoticeManagement(false);
+    setShowComplaintsManagement(false);
+    setShowTotalStudentsPage(false);
+    setShowTotalFacultyPage(false);
+    setShowAttendanceReport(false);
+    setShowAttendanceCategoryView(false);
+    setShowPerformanceCategoryView(false);
+    setShowMaterialsManagement(false);
+    setShowViewEditAttendance(false);
+    setShowTakeAttendance(false);
+    setShowTimetableManagement(false);
+    setShowAdminFacultyTimetable(false);
+    setShowLinksManagement(false);
+    setShowBloodBank(false);
+    setShowFacultyAttendance(false);
+    setShowAcademicsManagement(false);
+    setShowQuoteManagement(false);
+    setShowHolidayCalendar(false);
+    setNotificationComplaintId(null);
+  };
+
+  const openNotificationActivity = async (item: AdminNotificationItem) => {
+    const cleanPath = String(item.action_path || '').replace('/api/', '');
+    const segments = cleanPath.split('/').filter(Boolean);
+    const root = segments[0] || '';
+
+    resetAdminViews();
+    setShowNotifications(false);
+
+    if (!item.is_read) {
+      try {
+        await adminNotificationsAPI.markRead(item.id);
+      } catch (error) {
+        console.error('Failed to mark notification as read:', error);
+      }
+    }
+    void loadAdminNotifications();
+
+    if (root === 'complaints') {
+      const complaintIdSegment = segments.find((segment) => /^\d+$/.test(segment));
+      setNotificationComplaintId(complaintIdSegment ? Number(complaintIdSegment) : null);
+      setActiveSection('dashboard');
+      setShowComplaintsManagement(true);
+      return;
+    }
+    if (root === 'permissions') {
+      setActiveSection('dashboard');
+      setShowPermissionManagement(true);
+      return;
+    }
+    if (root === 'students') {
+      setActiveSection('user-management');
+      setShowTotalStudentsPage(true);
+      return;
+    }
+    if (root === 'faculty') {
+      setActiveSection('user-management');
+      setShowTotalFacultyPage(true);
+      return;
+    }
+    if (root === 'notices') {
+      setActiveSection('dashboard');
+      setShowNoticeManagement(true);
+      return;
+    }
+    if (root === 'materials') {
+      setActiveSection('user-management');
+      setShowMaterialsManagement(true);
+      return;
+    }
+    if (root === 'links') {
+      setActiveSection('links');
+      setShowLinksManagement(true);
+      return;
+    }
+    if (root === 'quotes') {
+      setActiveSection('quote');
+      setShowQuoteManagement(true);
+      return;
+    }
+    if (root === 'bloodbank') {
+      setActiveSection('blood-bank');
+      setShowBloodBank(true);
+      return;
+    }
+    if (root === 'attendance') {
+      setActiveSection('dashboard');
+      setShowViewEditAttendance(true);
+      return;
+    }
+    if (root === 'timetable') {
+      setActiveSection('user-management');
+      setShowTimetableManagement(true);
+      return;
+    }
+    if (root === 'subjects' || root === 'holidays' || root === 'period-blocks' || root === 'faculty-status') {
+      setActiveSection('academics');
+      setShowAcademicsManagement(true);
+      return;
+    }
+    if (root === 'auth') {
+      setShowProfile(true);
+      return;
+    }
+
+    setActiveSection('dashboard');
+  };
 
   // Calculate pending permissions count
   const pendingPermissions = permissions.filter((p) => p.status === 'pending').length;
@@ -421,7 +799,11 @@ React.useEffect(() => {
   if (showComplaintsManagement) {
     return (
       <AdminComplaintsManagement
-        onBack={() => setShowComplaintsManagement(false)}
+        onBack={() => {
+          setShowComplaintsManagement(false);
+          setNotificationComplaintId(null);
+        }}
+        initialComplaintDbId={notificationComplaintId ?? undefined}
       />
     );
   }
@@ -617,6 +999,697 @@ React.useEffect(() => {
     onLogout();
   };
 
+  const fetchBackupData = async (): Promise<BackupDatasetMap> => {
+    const [
+      students,
+      faculty,
+      notices,
+      permissions,
+      complaints,
+      attendance,
+      links,
+      quotes,
+      timetable,
+      subjects,
+      bloodbank,
+    ] = await Promise.all([
+      studentsAPI.getAll(),
+      facultyAPI.getAll(),
+      noticesAPI.getAll(),
+      permissionsAPI.getAll(),
+      complaintsAPI.getAll(),
+      attendanceAPI.getAll(),
+      linksAPI.getAll(),
+      quotesAPI.getAll(),
+      timetableAPI.getAll(),
+      subjectsAPI.getAll(),
+      bloodbankAPI.getAll(),
+    ]);
+
+    return {
+      students: Array.isArray(students) ? students : [],
+      faculty: Array.isArray(faculty) ? faculty : [],
+      notices: Array.isArray(notices) ? notices : [],
+      permissions: Array.isArray(permissions) ? permissions : [],
+      complaints: Array.isArray(complaints) ? complaints : [],
+      attendance: Array.isArray(attendance) ? attendance : [],
+      links: Array.isArray(links) ? links : [],
+      quotes: Array.isArray(quotes) ? quotes : [],
+      timetable: Array.isArray(timetable) ? timetable : [],
+      subjects: Array.isArray(subjects) ? subjects : [],
+      bloodbank: Array.isArray(bloodbank) ? bloodbank : [],
+    };
+  };
+
+  const handleBackupData = async () => {
+    setIsBackingUpData(true);
+    try {
+      const datasets = await fetchBackupData();
+      const payload = {
+        generatedAt: new Date().toISOString(),
+        generatedBy: adminName,
+        source: 'Admin Portal Settings Backup',
+        counts: Object.fromEntries(
+          Object.entries(datasets).map(([key, rows]) => [key, rows.length]),
+        ),
+        data: datasets,
+      };
+
+      downloadFile(
+        `admin-backup-${formatDownloadTimestamp()}.json`,
+        JSON.stringify(payload, null, 2),
+        'application/json',
+      );
+    } catch (error) {
+      console.error('Failed to backup admin data:', error);
+      alert('Failed to back up data. Please try again.');
+    } finally {
+      setIsBackingUpData(false);
+    }
+  };
+
+  const handleDownloadPdf = async (period: DownloadPeriodOption) => {
+    setIsDownloadingPdf(true);
+    setShowDownloadOptions(false);
+    try {
+      const datasets = await fetchBackupData();
+      const filteredDatasets: BackupDatasetMap = {
+        students: filterRecordsByMonths(datasets.students, period.months, ['created_at']),
+        faculty: filterRecordsByMonths(datasets.faculty, period.months, ['created_at']),
+        notices: filterRecordsByMonths(datasets.notices, period.months, ['created_at', 'date']),
+        permissions: filterRecordsByMonths(datasets.permissions, period.months, ['created_at', 'submittedDate', 'from_date']),
+        complaints: filterRecordsByMonths(datasets.complaints, period.months, ['created_at', 'date']),
+        attendance: filterRecordsByMonths(datasets.attendance, period.months, ['date', 'created_at']),
+        links: filterRecordsByMonths(datasets.links, period.months, ['created_at']),
+        quotes: filterRecordsByMonths(datasets.quotes, period.months, ['created_at']),
+        timetable: filterRecordsByMonths(datasets.timetable, period.months, ['created_at']),
+        subjects: filterRecordsByMonths(datasets.subjects, period.months, ['created_at']),
+        bloodbank: filterRecordsByMonths(datasets.bloodbank, period.months, ['created_at']),
+      };
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+      const generatedAt = new Date();
+      const timestamp = formatDownloadTimestamp();
+
+      doc.setFontSize(18);
+      doc.text('Admin Portal Data Report', 40, 44);
+      doc.setFontSize(10);
+      doc.text(`Generated by: ${adminName}`, 40, 64);
+      doc.text(`Generated at: ${generatedAt.toLocaleString()}`, 40, 80);
+      doc.text(`Period: ${period.label}`, 40, 96);
+
+      autoTable(doc, {
+        startY: 116,
+        head: [['Dataset', 'Records']],
+        body: Object.entries(filteredDatasets).map(([name, rows]) => [name, String(rows.length)]),
+        theme: 'grid',
+        headStyles: { fillColor: [22, 163, 74] },
+      });
+
+      const preferredColumns: Record<string, string[]> = {
+        students: ['full_name', 'name', 'username', 'roll_number', 'department', 'semester', 'section'],
+        faculty: ['full_name', 'name', 'employee_id', 'department', 'designation', 'email'],
+        notices: ['title', 'description', 'audience', 'date', 'time', 'created_at'],
+        permissions: ['student_name', 'roll_number', 'from_date', 'status', 'reason', 'created_at'],
+        complaints: ['student_name', 'title', 'subject', 'status', 'message', 'created_at'],
+        attendance: ['student_roll_number', 'date', 'period_number', 'subject', 'status', 'marked_by'],
+        links: ['title', 'url', 'category', 'description', 'created_at'],
+        quotes: ['quote', 'text', 'author', 'created_at'],
+        timetable: ['day_of_week', 'period_number', 'subject', 'faculty_name', 'semester', 'section'],
+        subjects: ['subject_name', 'name', 'code', 'semester', 'department'],
+        bloodbank: ['name', 'blood_group', 'contact', 'is_available'],
+      };
+
+      for (const [datasetName, rows] of Object.entries(filteredDatasets)) {
+        const records = Array.isArray(rows) ? rows : [];
+        if (records.length === 0) continue;
+
+        const columns = buildPdfColumns(records, preferredColumns[datasetName] || []);
+        if (columns.length === 0) continue;
+
+        doc.addPage();
+        doc.setFontSize(15);
+        doc.text(`${datasetName.toUpperCase()} DATA`, 40, 44);
+        doc.setFontSize(10);
+        doc.text(`Total records: ${records.length}`, 40, 62);
+
+        autoTable(doc, {
+          startY: 80,
+          head: [columns.map((column) => column.replace(/_/g, ' ').toUpperCase())],
+          body: records.map((record) => columns.map((column) => normalizeCellValue(record?.[column]))),
+          theme: 'striped',
+          styles: { fontSize: 8, cellPadding: 4, overflow: 'linebreak' },
+          headStyles: { fillColor: [5, 150, 105] },
+          margin: { left: 24, right: 24 },
+        });
+      }
+
+      doc.save(`admin-data-report-${period.months}m-${timestamp}.pdf`);
+    } catch (error) {
+      console.error('Failed to generate admin PDF report:', error);
+      alert('Failed to download PDF data report. Please try again.');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
+
+  const handleSemesterArchive = async () => {
+    setIsArchivingSemesterData(true);
+    try {
+      const [studentRows, attendanceRows, attendanceHistoryRows, timetableRows] = await Promise.all([
+        studentsAPI.getAll({ course: selectedArchiveCourse, academicYear: selectedArchiveAcademicYear }),
+        attendanceAPI.getAll(),
+        attendanceAPI
+          .getHistory({ course: selectedArchiveCourse, academicYear: selectedArchiveAcademicYear })
+          .catch((error) => {
+            console.warn('Attendance history endpoint unavailable, continuing without change history:', error);
+            return [];
+          }),
+        timetableAPI.getAll().catch((error) => {
+          console.warn('Timetable endpoint unavailable, continuing without class schedule details:', error);
+          return [];
+        }),
+      ]);
+
+      const students = Array.isArray(studentRows) ? studentRows : [];
+      const attendance = Array.isArray(attendanceRows) ? attendanceRows : [];
+      const attendanceHistory = Array.isArray(attendanceHistoryRows) ? attendanceHistoryRows : [];
+      const timetable = Array.isArray(timetableRows) ? timetableRows : [];
+
+      const validRollNumbers = new Set(
+        students.flatMap((student: any) => [student.roll_number, student.register_number].filter(Boolean)),
+      );
+
+      const filteredAttendance = attendance.filter((row: any) =>
+        validRollNumbers.has(row.student_roll_number),
+      );
+
+      const studentSnapshots = students.map((student: any) => {
+        const studentRollKeys = new Set([student.roll_number, student.register_number].filter(Boolean));
+        const studentAttendance = filteredAttendance.filter((row: any) => studentRollKeys.has(row.student_roll_number));
+        const studentHistory = attendanceHistory.filter((row: any) => studentRollKeys.has(row.student_roll_number));
+        const classScheduleDetails = timetable
+          .filter((slot: any) =>
+            String(slot.course || '').trim().toLowerCase() === String(student.course || student.department || '').trim().toLowerCase() &&
+            String(slot.semester || '').trim() === String(student.semester || '').trim() &&
+            String(slot.section || '').trim().toLowerCase() === String(student.section || '').trim().toLowerCase(),
+          )
+          .sort((a: any, b: any) => {
+            const dayCompare = String(a.day_of_week || '').localeCompare(String(b.day_of_week || ''));
+            if (dayCompare !== 0) return dayCompare;
+            return Number(a.period_number || 0) - Number(b.period_number || 0);
+          })
+          .map((slot: any) => ({
+            day: normalizeCellValue(slot.day_of_week),
+            period: normalizeCellValue(slot.period_number),
+            subject: normalizeCellValue(slot.subject),
+            time: normalizeCellValue(slot.time),
+            faculty: normalizeCellValue(slot.faculty_name),
+          }));
+        const classScheduleMap = new Map<string, { subject: string; time: string; faculty: string }>();
+        classScheduleDetails.forEach((slot: any) => {
+          classScheduleMap.set(`${slot.day}-${slot.period}`, {
+            subject: slot.subject,
+            time: slot.time,
+            faculty: slot.faculty,
+          });
+        });
+        const totalClasses = studentAttendance.length;
+        const presentClasses = studentAttendance.filter((row: any) => row.status === 'present').length;
+        const absentClasses = studentAttendance.filter((row: any) => row.status === 'absent').length;
+        const maxDetectedPeriod = studentAttendance.reduce((maxValue: number, row: any) => {
+          const periodValue = Number(row.period_number || 0);
+          return Number.isFinite(periodValue) ? Math.max(maxValue, periodValue) : maxValue;
+        }, 0);
+        const periodCount = Math.max(4, maxDetectedPeriod || 0);
+
+        const monthlyAttendanceMap = new Map<string, {
+          monthLabel: string;
+          monthDate: Date;
+          rows: Map<string, {
+            rowDate: Date;
+            displayDate: string;
+            dayName: string;
+            periodStatuses: string[];
+            absentPeriods: number[];
+          }>;
+        }>();
+
+        studentAttendance.forEach((row: any) => {
+          const parsedDate = parseRecordDate(row.date);
+          if (!parsedDate) return;
+
+          const monthKey = `${parsedDate.getFullYear()}-${String(parsedDate.getMonth() + 1).padStart(2, '0')}`;
+          const monthEntry = monthlyAttendanceMap.get(monthKey) || {
+            monthLabel: parsedDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+            monthDate: new Date(parsedDate.getFullYear(), parsedDate.getMonth(), 1),
+            rows: new Map(),
+          };
+
+          const dateKey = formatPdfDate(parsedDate);
+          const rowEntry = monthEntry.rows.get(dateKey) || {
+            rowDate: parsedDate,
+            displayDate: formatAttendanceDisplayDate(parsedDate),
+            dayName: formatAttendanceDay(parsedDate),
+            periodStatuses: Array.from({ length: periodCount }, () => ''),
+            absentPeriods: [],
+          };
+
+          if (rowEntry.periodStatuses.length < periodCount) {
+            rowEntry.periodStatuses = [
+              ...rowEntry.periodStatuses,
+              ...Array.from({ length: periodCount - rowEntry.periodStatuses.length }, () => ''),
+            ];
+          }
+
+          const periodIndex = Math.max(0, Number(row.period_number || 1) - 1);
+          if (periodIndex < rowEntry.periodStatuses.length) {
+            const statusValue = String(row.status || '').toLowerCase() === 'present' ? 'P' : String(row.status || '').toLowerCase() === 'absent' ? 'A' : normalizeCellValue(row.status);
+            rowEntry.periodStatuses[periodIndex] = statusValue;
+            if (statusValue === 'A' && !rowEntry.absentPeriods.includes(periodIndex + 1)) {
+              rowEntry.absentPeriods.push(periodIndex + 1);
+            }
+          }
+
+          monthEntry.rows.set(dateKey, rowEntry);
+          monthlyAttendanceMap.set(monthKey, monthEntry);
+        });
+
+        const monthlyAttendanceSections = Array.from(monthlyAttendanceMap.values())
+          .sort((a, b) => a.monthDate.getTime() - b.monthDate.getTime())
+          .map((monthEntry) => ({
+            monthLabel: monthEntry.monthLabel,
+            rows: Array.from(monthEntry.rows.values())
+              .sort((a, b) => a.rowDate.getTime() - b.rowDate.getTime())
+              .map((rowEntry) => ({
+                ...rowEntry,
+                periodCells: Array.from({ length: periodCount }, (_, idx) => {
+                  const periodNumber = idx + 1;
+                  const scheduleInfo = classScheduleMap.get(`${rowEntry.dayName}-${periodNumber}`);
+                  const statusValue = rowEntry.periodStatuses[idx] || '-';
+                  if (!scheduleInfo) {
+                    return `${statusValue}`;
+                  }
+                  return [
+                    statusValue,
+                    scheduleInfo.subject,
+                    scheduleInfo.time !== '-' ? scheduleInfo.time : '',
+                    scheduleInfo.faculty !== '-' ? scheduleInfo.faculty : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n');
+                }),
+                remarks:
+                  rowEntry.absentPeriods.length === 0
+                    ? ''
+                    : rowEntry.absentPeriods.length === 1
+                      ? `Absent in Period ${rowEntry.absentPeriods[0]}`
+                      : `Absent in Periods ${rowEntry.absentPeriods.join(', ')}`,
+              })),
+          }));
+
+        return {
+          student,
+          attendanceSummary: {
+            totalClasses,
+            presentClasses,
+            absentClasses,
+            attendancePercentage: totalClasses > 0 ? Number(((presentClasses / totalClasses) * 100).toFixed(2)) : 0,
+          },
+          attendanceRecords: studentAttendance,
+          monthlyAttendanceSections,
+          periodCount,
+          attendanceChangeHistory: studentHistory,
+        };
+      });
+
+      const archivePayload = {
+        generatedAt: new Date().toISOString(),
+        generatedBy: adminName,
+        source: 'Admin Portal Semester Student Archive',
+        filters: {
+          course: selectedArchiveCourse,
+          academicYear: selectedArchiveAcademicYear,
+        },
+        totals: {
+          students: students.length,
+          attendanceRecords: filteredAttendance.length,
+          attendanceHistoryRecords: attendanceHistory.length,
+        },
+        note: 'Attendance change history includes before/after values for edits recorded from this update onward.',
+        students: studentSnapshots,
+      };
+
+      const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+      const timestamp = formatDownloadTimestamp();
+
+      doc.setFontSize(18);
+      doc.text('Semester Student Archive', 40, 42);
+      doc.setFontSize(10);
+      doc.text(`Generated by: ${adminName}`, 40, 60);
+      doc.text(`Generated at: ${new Date().toLocaleString()}`, 40, 74);
+      doc.text(`Course: ${selectedArchiveCourse}`, 40, 88);
+      doc.text(`Academic Year: ${selectedArchiveAcademicYear}`, 170, 88);
+      doc.text(`Students: ${archivePayload.totals.students}`, 300, 88);
+      doc.text(`Attendance Rows: ${archivePayload.totals.attendanceRecords}`, 420, 88);
+
+      autoTable(doc, {
+        startY: 106,
+        head: [['Student Name', 'Roll Number', 'Section', 'Present', 'Absent', 'Attendance %', 'History Changes']],
+        body: studentSnapshots.map((entry: any) => [
+          normalizeCellValue(entry.student.full_name || entry.student.name),
+          normalizeCellValue(entry.student.roll_number || entry.student.register_number),
+          normalizeCellValue(entry.student.section),
+          String(entry.attendanceSummary.presentClasses),
+          String(entry.attendanceSummary.absentClasses),
+          `${entry.attendanceSummary.attendancePercentage}%`,
+          String((entry.attendanceChangeHistory || []).length),
+        ]),
+        theme: 'grid',
+        headStyles: { fillColor: [217, 119, 6] },
+        styles: { fontSize: 9, cellPadding: 5 },
+        margin: { left: 24, right: 24 },
+      });
+
+      studentSnapshots.forEach((entry: any) => {
+        doc.addPage();
+        doc.setFontSize(16);
+        doc.text(
+          `${normalizeCellValue(entry.student.full_name || entry.student.name)} - Academic Year Archive`,
+          40,
+          42,
+        );
+        doc.setFontSize(10);
+        doc.text(
+          `Roll No: ${normalizeCellValue(entry.student.roll_number || entry.student.register_number)} | Course: ${selectedArchiveCourse} | Academic Year: ${selectedArchiveAcademicYear} | Section: ${normalizeCellValue(entry.student.section)}`,
+          40,
+          60,
+        );
+
+        autoTable(doc, {
+          startY: 78,
+          head: [['Metric', 'Value']],
+          body: [
+            ['Student Name', normalizeCellValue(entry.student.full_name || entry.student.name)],
+            ['Email', normalizeCellValue(entry.student.email)],
+            ['Phone', normalizeCellValue(entry.student.phone)],
+            ['Department', normalizeCellValue(entry.student.department || entry.student.course)],
+            ['Present Classes', String(entry.attendanceSummary.presentClasses)],
+            ['Absent Classes', String(entry.attendanceSummary.absentClasses)],
+            ['Attendance Percentage', `${entry.attendanceSummary.attendancePercentage}%`],
+          ],
+          theme: 'striped',
+          headStyles: { fillColor: [234, 88, 12] },
+          styles: { fontSize: 9, cellPadding: 5 },
+          tableWidth: 'auto',
+          margin: { left: 24, right: 24 },
+        });
+
+        let currentY = (((doc as any).lastAutoTable?.finalY) || 78) + 22;
+
+        doc.setFontSize(13);
+        doc.text('Attendance Record With Class Details', 24, currentY);
+        currentY += 10;
+
+        const periodHeaders = Array.from({ length: entry.periodCount }, (_, idx) => `Period ${idx + 1}`);
+
+        if (entry.monthlyAttendanceSections.length === 0) {
+          autoTable(doc, {
+            startY: currentY + 8,
+            head: [['Date', 'Day', ...periodHeaders, 'Remarks']],
+            body: [['-', '-', ...periodHeaders.map(() => '-'), 'No attendance records']],
+            theme: 'grid',
+            headStyles: { fillColor: [37, 99, 235] },
+            styles: { fontSize: 8, cellPadding: 4 },
+            margin: { left: 24, right: 24 },
+          });
+          currentY = (((doc as any).lastAutoTable?.finalY) || currentY) + 18;
+        } else {
+          entry.monthlyAttendanceSections.forEach((section: any, sectionIndex: number) => {
+            if (currentY > 700) {
+              doc.addPage();
+              currentY = 40;
+            }
+
+            doc.setFontSize(12);
+            doc.text(section.monthLabel, 24, currentY + 12);
+
+            autoTable(doc, {
+              startY: currentY + 20,
+              head: [['Date', 'Day', ...periodHeaders, 'Remarks']],
+              body: section.rows.map((row: any) => [
+                row.displayDate,
+                row.dayName,
+                ...Array.from({ length: entry.periodCount }, (_, idx) => row.periodCells[idx] || '-'),
+                row.remarks,
+              ]),
+              theme: 'grid',
+              headStyles: { fillColor: [37, 99, 235] },
+              styles: { fontSize: 7, cellPadding: 4, valign: 'middle' },
+              columnStyles: {
+                0: { halign: 'left', cellWidth: 60 },
+                1: { halign: 'left', cellWidth: 70 },
+                ...Object.fromEntries(
+                  Array.from({ length: entry.periodCount }, (_, idx) => [
+                    idx + 2,
+                    { halign: 'center', cellWidth: 90 },
+                  ]),
+                ),
+                [entry.periodCount + 2]: { halign: 'left', cellWidth: 140 },
+              },
+              margin: { left: 24, right: 24 },
+            });
+
+            currentY = (((doc as any).lastAutoTable?.finalY) || (currentY + 20)) + 18;
+          });
+        }
+
+        autoTable(doc, {
+          startY: currentY,
+          head: [['Changed At', 'Date', 'Period', 'Before Status', 'After Status', 'Before Subject', 'After Subject']],
+          body:
+            entry.attendanceChangeHistory.length > 0
+              ? entry.attendanceChangeHistory.map((row: any) => [
+                  normalizeCellValue(row.changed_at),
+                  normalizeCellValue(row.attendance_date),
+                  normalizeCellValue(row.period_number),
+                  normalizeCellValue(row.previous_status),
+                  normalizeCellValue(row.new_status),
+                  normalizeCellValue(row.previous_subject),
+                  normalizeCellValue(row.new_subject),
+                ])
+              : [['-', '-', '-', '-', '-', 'No recorded changes', '-']],
+          theme: 'striped',
+          headStyles: { fillColor: [59, 130, 246] },
+          styles: { fontSize: 8, cellPadding: 4 },
+          margin: { left: 24, right: 24 },
+        });
+      });
+
+      doc.save(
+        `academic-year-archive-${selectedArchiveCourse}-${selectedArchiveAcademicYear}-${timestamp}.pdf`,
+      );
+    } catch (error) {
+      console.error('Failed to archive semester student data:', error);
+      alert('Failed to archive semester student data. Please try again.');
+    } finally {
+      setIsArchivingSemesterData(false);
+    }
+  };
+
+  const handleArchiveExcelExport = async () => {
+    setIsExportingArchiveExcel(true);
+    try {
+      const [studentRows, attendanceRows, attendanceHistoryRows, timetableRows] = await Promise.all([
+        studentsAPI.getAll({ course: selectedArchiveCourse, academicYear: selectedArchiveAcademicYear }),
+        attendanceAPI.getAll(),
+        attendanceAPI
+          .getHistory({ course: selectedArchiveCourse, academicYear: selectedArchiveAcademicYear })
+          .catch((error) => {
+            console.warn('Attendance history endpoint unavailable, continuing without change history:', error);
+            return [];
+          }),
+        timetableAPI.getAll().catch((error) => {
+          console.warn('Timetable endpoint unavailable, continuing without class schedule details:', error);
+          return [];
+        }),
+      ]);
+
+      const students = Array.isArray(studentRows) ? studentRows : [];
+      const attendance = Array.isArray(attendanceRows) ? attendanceRows : [];
+      const attendanceHistory = Array.isArray(attendanceHistoryRows) ? attendanceHistoryRows : [];
+      const timetable = Array.isArray(timetableRows) ? timetableRows : [];
+
+      const validRollNumbers = new Set(
+        students.flatMap((student: any) => [student.roll_number, student.register_number].filter(Boolean)),
+      );
+
+      const filteredAttendance = attendance.filter((row: any) =>
+        validRollNumbers.has(row.student_roll_number),
+      );
+
+      const workbook = XLSX.utils.book_new();
+
+      const summaryRows = students.map((student: any) => {
+        const studentRollKeys = new Set([student.roll_number, student.register_number].filter(Boolean));
+        const studentAttendance = filteredAttendance.filter((row: any) => studentRollKeys.has(row.student_roll_number));
+        const presentClasses = studentAttendance.filter((row: any) => row.status === 'present').length;
+        const absentClasses = studentAttendance.filter((row: any) => row.status === 'absent').length;
+        return {
+          'Student Name': normalizeCellValue(student.full_name || student.name),
+          'Roll Number': normalizeCellValue(student.roll_number || student.register_number),
+          'Section': normalizeCellValue(student.section),
+          'Academic Year': selectedArchiveAcademicYear,
+          'Present Classes': presentClasses,
+          'Absent Classes': absentClasses,
+          'Attendance %': studentAttendance.length > 0 ? Number(((presentClasses / studentAttendance.length) * 100).toFixed(2)) : 0,
+        };
+      });
+
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(summaryRows), 'Summary');
+
+      students.forEach((student: any, index: number) => {
+        const studentRollKeys = new Set([student.roll_number, student.register_number].filter(Boolean));
+        const studentAttendance = filteredAttendance.filter((row: any) => studentRollKeys.has(row.student_roll_number));
+        const studentHistory = attendanceHistory.filter((row: any) => studentRollKeys.has(row.student_roll_number));
+        const classScheduleDetails = timetable
+          .filter((slot: any) =>
+            String(slot.course || '').trim().toLowerCase() === String(student.course || student.department || '').trim().toLowerCase() &&
+            String(slot.semester || '').trim() === String(student.semester || '').trim() &&
+            String(slot.section || '').trim().toLowerCase() === String(student.section || '').trim().toLowerCase(),
+          )
+          .map((slot: any) => ({
+            day: normalizeCellValue(slot.day_of_week),
+            period: String(slot.period_number || ''),
+            subject: normalizeCellValue(slot.subject),
+            time: normalizeCellValue(slot.time),
+            faculty: normalizeCellValue(slot.faculty_name),
+          }));
+
+        const classScheduleMap = new Map<string, { subject: string; time: string; faculty: string }>();
+        classScheduleDetails.forEach((slot: any) => {
+          classScheduleMap.set(`${slot.day}-${slot.period}`, {
+            subject: slot.subject,
+            time: slot.time,
+            faculty: slot.faculty,
+          });
+        });
+
+        const periodCount = Math.max(
+          4,
+          studentAttendance.reduce((maxValue: number, row: any) => {
+            const periodValue = Number(row.period_number || 0);
+            return Number.isFinite(periodValue) ? Math.max(maxValue, periodValue) : maxValue;
+          }, 0),
+        );
+
+        const monthlyAttendanceMap = new Map<string, any[]>();
+
+        studentAttendance.forEach((row: any) => {
+          const parsedDate = parseRecordDate(row.date);
+          if (!parsedDate) return;
+          const monthLabel = parsedDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+          const dateKey = formatPdfDate(parsedDate);
+          const monthRows = monthlyAttendanceMap.get(monthLabel) || [];
+          let existingRow = monthRows.find((entry) => entry.dateKey === dateKey);
+          if (!existingRow) {
+            existingRow = {
+              dateKey,
+              Date: formatAttendanceDisplayDate(parsedDate),
+              Day: formatAttendanceDay(parsedDate),
+              periodStatuses: Array.from({ length: periodCount }, () => '-'),
+              absentPeriods: [] as number[],
+            };
+            monthRows.push(existingRow);
+            monthlyAttendanceMap.set(monthLabel, monthRows);
+          }
+          const periodIndex = Math.max(0, Number(row.period_number || 1) - 1);
+          const statusValue = String(row.status || '').toLowerCase() === 'present' ? 'P' : String(row.status || '').toLowerCase() === 'absent' ? 'A' : normalizeCellValue(row.status);
+          existingRow.periodStatuses[periodIndex] = statusValue;
+          if (statusValue === 'A' && !existingRow.absentPeriods.includes(periodIndex + 1)) {
+            existingRow.absentPeriods.push(periodIndex + 1);
+          }
+        });
+
+        const sheetRows: Array<Record<string, string | number>> = [
+          {
+            'Student Name': normalizeCellValue(student.full_name || student.name),
+            'Roll Number': normalizeCellValue(student.roll_number || student.register_number),
+            'Course': selectedArchiveCourse,
+            'Academic Year': selectedArchiveAcademicYear,
+            'Section': normalizeCellValue(student.section),
+          },
+          {},
+        ];
+
+        Array.from(monthlyAttendanceMap.entries()).forEach(([monthLabel, monthRows]) => {
+          sheetRows.push({ Month: monthLabel });
+          monthRows
+            .sort((a, b) => a.dateKey.localeCompare(b.dateKey))
+            .forEach((row) => {
+              const excelRow: Record<string, string | number> = {
+                Date: row.Date,
+                Day: row.Day,
+              };
+              Array.from({ length: periodCount }, (_, idx) => {
+                const periodNumber = idx + 1;
+                const scheduleInfo = classScheduleMap.get(`${row.Day}-${periodNumber}`);
+                excelRow[`Period ${periodNumber}`] = [
+                  row.periodStatuses[idx] || '-',
+                  scheduleInfo?.subject || '',
+                  scheduleInfo?.time && scheduleInfo.time !== '-' ? scheduleInfo.time : '',
+                  scheduleInfo?.faculty && scheduleInfo.faculty !== '-' ? scheduleInfo.faculty : '',
+                ]
+                  .filter(Boolean)
+                  .join(' | ');
+              });
+              excelRow.Remarks =
+                row.absentPeriods.length === 0
+                  ? ''
+                  : row.absentPeriods.length === 1
+                    ? `Absent in Period ${row.absentPeriods[0]}`
+                    : `Absent in Periods ${row.absentPeriods.join(', ')}`;
+              sheetRows.push(excelRow);
+            });
+          sheetRows.push({});
+        });
+
+        if (studentHistory.length > 0) {
+          sheetRows.push({ Month: 'Attendance Change History' });
+          studentHistory.forEach((row: any) => {
+            sheetRows.push({
+              Date: normalizeCellValue(row.attendance_date),
+              Day: '',
+              'Period 1': `Changed At: ${normalizeCellValue(row.changed_at)}`,
+              'Period 2': `Period: ${normalizeCellValue(row.period_number)}`,
+              'Period 3': `Before: ${normalizeCellValue(row.previous_status)} | ${normalizeCellValue(row.previous_subject)}`,
+              'Period 4': `After: ${normalizeCellValue(row.new_status)} | ${normalizeCellValue(row.new_subject)}`,
+              Remarks: '',
+            });
+          });
+        }
+
+        const sheetName = `${index + 1}_${String(student.full_name || student.name || 'Student')}`
+          .replace(/[\\\/\?\*\[\]:]/g, '')
+          .slice(0, 31);
+        XLSX.utils.book_append_sheet(
+          workbook,
+          XLSX.utils.json_to_sheet(sheetRows, { skipHeader: false }),
+          sheetName || `Student_${index + 1}`,
+        );
+      });
+
+      XLSX.writeFile(
+        workbook,
+        `academic-year-archive-${selectedArchiveCourse}-${selectedArchiveAcademicYear}-${formatDownloadTimestamp()}.xlsx`,
+      );
+    } catch (error) {
+      console.error('Failed to export archive Excel sheet:', error);
+      alert('Failed to export archive Excel sheet. Please try again.');
+    } finally {
+      setIsExportingArchiveExcel(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-gradient-to-b from-gray-50 to-green-50 font-['Poppins',sans-serif]">
       {/* Header - Green Theme */}
@@ -638,9 +1711,15 @@ React.useEffect(() => {
               <div>
                 <h1 className="text-white text-xl sm:text-2xl">
                   <span className="font-normal">Hello, </span>
-                  <span className="font-bold">admin</span>
+                  <span className="font-bold">{adminName}</span>
                 </h1>
-                <p className="text-sm text-green-100">Welcome to Admin Portal</p>
+                <div className="mt-1 flex items-center gap-2">
+                  <p className="text-sm text-green-100">Welcome to Admin Portal</p>
+                  <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${adminActorMeta.chipClassName}`}>
+                    <span className={`h-2 w-2 rounded-full ${adminActorMeta.dotClassName}`} />
+                    {adminActorMeta.label}
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -661,8 +1740,73 @@ React.useEffect(() => {
                 }
                 return null;
               })()}
+              {showNotificationBell && (
+                <div className="relative">
+                  <button
+                    onClick={() => setShowNotifications((prev) => !prev)}
+                    className="relative h-10 w-10 rounded-full bg-white/20 hover:bg-white/30 flex items-center justify-center transition-colors"
+                    aria-label="Notifications"
+                  >
+                    <Bell className="h-5 w-5 text-white" />
+                    {unreadNotificationCount > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] leading-[18px] text-center">
+                        {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
+                      </span>
+                    )}
+                  </button>
+
+                  {showNotifications && (
+                    <div className="absolute right-0 mt-2 w-[360px] max-h-[440px] overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl z-30">
+                      <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100">
+                        <p className="text-sm font-semibold text-gray-900">Second Admin Activity</p>
+                        <button
+                          onClick={() => void handleMarkAllNotificationsRead()}
+                          className="text-xs text-green-600 hover:text-green-700"
+                        >
+                          Mark all read
+                        </button>
+                      </div>
+                      <div className="max-h-[380px] overflow-y-auto">
+                        {notifications.length === 0 ? (
+                          <p className="px-4 py-6 text-sm text-gray-500 text-center">No activity from second admin yet.</p>
+                        ) : (
+                        notifications.map((item) => {
+                          const readableAction = buildReadableActionFromPath(
+                            item.action_method,
+                            item.action_path,
+                            item.action_label,
+                          );
+                          return (
+                            <div
+                              key={item.id}
+                              className={`w-full px-4 py-3 text-left border-b border-gray-100 hover:bg-gray-50 transition-colors ${
+                                item.is_read ? 'bg-white' : 'bg-green-50/40'
+                              }`}
+                            >
+                              <button
+                                onClick={() => void openNotificationActivity(item)}
+                                className="w-full text-left"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <span className={`h-2 w-2 rounded-full ${getAdminActorMeta(item.actor_username || '').dotClassName}`} />
+                                  <p className="text-sm text-gray-900">
+                                    <span className="font-medium">{item.actor_name}</span> {readableAction}
+                                  </p>
+                                </div>
+                                <p className="mt-1 text-[11px] text-gray-500">{new Date(item.created_at).toLocaleString()}</p>
+                              </button>
+                            </div>
+                          );
+                        })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               <ProfileAvatar
                 userName={adminName}
+                profileImage={adminProfileImage}
                 onClick={() => setShowProfile(true)}
                 themeColor="green"
                 className="border-white"
@@ -856,6 +2000,31 @@ React.useEffect(() => {
                     </div>
                     <ChevronRight className={`w-5 h-5 ${
                       activeSection === 'quote' ? 'text-green-700' : 'text-gray-400'
+                    }`} />
+                  </button>
+
+                  <button
+                    onClick={() => handleMenuClick('settings')}
+                    className={`w-full flex items-center justify-between px-4 py-3.5 rounded-xl transition-all group ${
+                      activeSection === 'settings'
+                        ? 'bg-green-50 text-green-700'
+                        : 'text-gray-700 hover:bg-gray-50'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className={`p-2 rounded-lg ${
+                        activeSection === 'settings'
+                          ? 'bg-green-100'
+                          : 'bg-gray-100 group-hover:bg-gray-200'
+                      }`}>
+                        <Settings className={`w-5 h-5 ${
+                          activeSection === 'settings' ? 'text-green-700' : 'text-gray-600'
+                        }`} />
+                      </div>
+                      <span className="font-medium">Settings</span>
+                    </div>
+                    <ChevronRight className={`w-5 h-5 ${
+                      activeSection === 'settings' ? 'text-green-700' : 'text-gray-400'
                     }`} />
                   </button>
                 </nav>
@@ -1546,6 +2715,127 @@ React.useEffect(() => {
                 <FileText className="w-6 h-6" />
                 <span className="font-medium text-lg">Manage Quotes</span>
               </button>
+            </div>
+          )}
+
+          {activeSection === 'settings' && (
+            <div>
+              <h2 className="text-gray-900 mb-4">Settings</h2>
+              <p className="text-gray-600 mb-6">Create an admin backup file, export the current portal data into a PDF report, or archive student records semester-wise.</p>
+
+              <div className="grid gap-5 lg:grid-cols-2 xl:grid-cols-3">
+                <div className="flex min-h-[260px] flex-col rounded-3xl border border-slate-200 bg-gradient-to-br from-slate-700 via-slate-800 to-slate-900 p-6 text-white shadow-lg">
+                  <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-white/12">
+                    <Database className="h-7 w-7" />
+                  </div>
+                  <div className="mb-6">
+                    <h3 className="text-xl font-semibold">Backup Data</h3>
+                    <p className="mt-2 text-sm text-slate-200">
+                      Download a full JSON backup of the admin portal datasets for safe storage and recovery.
+                    </p>
+                  </div>
+                  <div className="mt-auto">
+                    <button
+                  onClick={() => void handleBackupData()}
+                  disabled={isBackingUpData || isDownloadingPdf || isArchivingSemesterData}
+                      className="w-full rounded-2xl bg-white px-5 py-3.5 text-base font-semibold text-slate-900 shadow-sm transition-all hover:bg-slate-100 active:scale-95 disabled:cursor-not-allowed disabled:opacity-70"
+                    >
+                      {isBackingUpData ? 'Preparing Backup...' : 'Download Backup'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="relative flex min-h-[260px] flex-col rounded-3xl border border-emerald-100 bg-gradient-to-br from-emerald-500 via-emerald-600 to-teal-600 p-6 text-white shadow-lg">
+                  <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-white/14">
+                    <Download className="h-7 w-7" />
+                  </div>
+                  <div className="mb-6">
+                    <h3 className="text-xl font-semibold">Download Data PDF</h3>
+                    <p className="mt-2 text-sm text-emerald-50">
+                      Export a PDF report for a selected recent time range with dataset counts and record tables.
+                    </p>
+                  </div>
+                  <div className="mt-auto">
+                    <button
+                      onClick={() => setShowDownloadOptions((prev) => !prev)}
+                      disabled={isDownloadingPdf || isBackingUpData || isArchivingSemesterData}
+                      className="w-full rounded-2xl bg-white px-5 py-3.5 text-base font-semibold text-emerald-700 shadow-sm transition-all hover:bg-emerald-50 active:scale-95 disabled:cursor-not-allowed disabled:opacity-70"
+                    >
+                      {isDownloadingPdf ? 'Generating PDF...' : 'Choose Download Period'}
+                    </button>
+                  </div>
+
+                  {showDownloadOptions && !isDownloadingPdf && (
+                    <div className="absolute inset-x-6 top-[calc(100%-6px)] z-20 rounded-2xl border border-emerald-100 bg-white p-2 shadow-2xl">
+                      {DOWNLOAD_PERIOD_OPTIONS.map((option) => (
+                        <button
+                          key={option.months}
+                          onClick={() => void handleDownloadPdf(option)}
+                          className="flex w-full items-center justify-between rounded-xl px-4 py-3 text-left text-gray-700 transition-colors hover:bg-emerald-50 hover:text-emerald-700"
+                        >
+                          <span className="font-medium">{option.label}</span>
+                          <span className="text-sm text-gray-500">{option.months}M</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex min-h-[260px] flex-col rounded-3xl border border-amber-200 bg-gradient-to-br from-amber-50 to-orange-50 p-6 shadow-lg">
+                  <div className="mb-4">
+                    <h3 className="text-xl font-semibold text-gray-900">Semester Student Archive</h3>
+                    <p className="mt-2 text-sm text-gray-600">
+                      Save the selected course and academic year with student profile data, attendance records, and recorded before/after attendance changes.
+                    </p>
+                  </div>
+
+                  <div className="grid gap-3">
+                    <div>
+                      <label className="mb-1.5 block text-sm font-medium text-gray-700">Course</label>
+                      <select
+                        value={selectedArchiveCourse}
+                        onChange={(e) => setSelectedArchiveCourse(e.target.value)}
+                        className="w-full rounded-xl border border-amber-200 bg-white px-4 py-3 text-gray-700 outline-none transition-colors focus:border-amber-400"
+                      >
+                        {COURSES.map((course) => (
+                          <option key={course} value={course}>
+                            {course}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1.5 block text-sm font-medium text-gray-700">Academic Year</label>
+                      <select
+                        value={selectedArchiveAcademicYear}
+                        onChange={(e) => setSelectedArchiveAcademicYear(e.target.value)}
+                        className="w-full rounded-xl border border-amber-200 bg-white px-4 py-3 text-gray-700 outline-none transition-colors focus:border-amber-400"
+                      >
+                        {ACADEMIC_YEAR_OPTIONS.map((academicYear) => (
+                          <option key={academicYear} value={academicYear}>
+                            {academicYear}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <p className="mt-4 text-xs text-amber-800">
+                    If attendance history is not available yet, the archive will still download with current attendance data.
+                  </p>
+
+                  <div className="mt-auto pt-5">
+                    <button
+                      onClick={() => void handleSemesterArchive()}
+                      disabled={isArchivingSemesterData || isBackingUpData || isDownloadingPdf}
+                      className="w-full rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 px-5 py-3.5 text-base font-semibold text-white shadow-sm transition-all hover:shadow-md active:scale-95 disabled:cursor-not-allowed disabled:opacity-70"
+                    >
+                      {isArchivingSemesterData ? 'Preparing Archive PDF...' : 'Download Archive PDF'}
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </div>
